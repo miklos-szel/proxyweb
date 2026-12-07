@@ -43,19 +43,24 @@ class TestSettingsSave(unittest.TestCase):
                          f"save returned {resp.status_code}; body: {resp.text!r}")
 
     def test_save_invalid_yaml_returns_error(self):
-        """Submitting broken YAML must not return 200."""
+        """Submitting broken YAML must return HTTP 400 (not 200 or 500)."""
         payload = {"settings": "not: valid: yaml: [[[", "_csrf_token": self.s.csrf_token}
         resp = self.s.session.post(f"{BASE_URL}/settings/save/", data=payload, timeout=10)
-        self.assertNotEqual(resp.status_code, 200,
-                            "broken YAML was accepted without error")
+        self.assertEqual(resp.status_code, 400,
+                         f"expected 400 for broken YAML, got {resp.status_code}")
 
     def test_save_missing_required_section_returns_error(self):
-        """YAML missing a required section (auth) must not return 200."""
+        """YAML missing a required section (auth) must return HTTP 400."""
         bad_yaml = "global:\n  default_server: x\nflask:\n  SECRET_KEY: x\nservers:\n  x:\n    dsn: []\nmisc:\n  apply_config: []\n"
         payload = {"settings": bad_yaml, "_csrf_token": self.s.csrf_token}
         resp = self.s.session.post(f"{BASE_URL}/settings/save/", data=payload, timeout=10)
-        self.assertNotEqual(resp.status_code, 200,
-                            "YAML missing auth section was accepted without error")
+        self.assertEqual(resp.status_code, 400,
+                         f"expected 400 for YAML missing auth, got {resp.status_code}")
+
+    def test_get_settings_save_is_405(self):
+        """Regression: GET /settings/save/ must be rejected with 405, not run save logic."""
+        resp = self.s.session.get(f"{BASE_URL}/settings/save/", timeout=10)
+        self.assertEqual(resp.status_code, 405)
 
 
 class TestRawSettingsInvalidYamlKeepsEdits(unittest.TestCase):
@@ -243,30 +248,38 @@ class TestSettingsUIServer(unittest.TestCase):
             self.s.post_form("/settings/save/", {"settings": self._original_yaml})
 
     def test_add_server_via_ui_form_produces_block_yaml(self):
-        """The exported config YAML must use block format for DSN list entries.
+        """Submitting a newly added server via /settings/ui_save/ must emit block YAML."""
+        form_data = {
+            "global_default_server": "ui_block_srv",
+            "server_count": "1",
+            "server_0_name": "ui_block_srv",
+            "server_0_dsn_count": "1",
+            "server_0_dsn_0_host": "proxysql2",
+            "server_0_dsn_0_user": "radmin",
+            "server_0_dsn_0_passwd": "radmin",
+            "server_0_dsn_0_port": "6032",
+            "server_0_dsn_0_db": "main",
+            "auth_admin_user": USERNAME,
+            "auth_admin_password": PASSWORD,
+            "flask_SECRET_KEY": "12345678901234567890",
+        }
+        resp = self.s.post_form("/settings/ui_save/", form_data)
+        self.assertTrue(resp.json().get("success"), resp.text)
 
-        Before the fix, dict_to_yaml() called dict_to_yaml_inline() for dict items in lists,
-        producing: - {"host": "proxysql", "port": 6032}
-        After the fix the output is proper block YAML:
-          - host: proxysql
-            user: radmin
-            ...
-        The test config already has DSN entries, so we can verify by just exporting.
-        """
         export = self.s.get("/settings/export/").json()
         self.assertTrue(export.get("success"), f"export failed: {export.get('error')}")
         yaml_text = export["yaml"]
 
-        # The config must have at least one DSN entry
+        self.assertIn("ui_block_srv:", yaml_text)
         self.assertIn("dsn:", yaml_text, "No DSN section found in exported YAML")
-        # No line should start with '- {' (inline dict format)
         for line in yaml_text.splitlines():
             stripped = line.lstrip()
             self.assertFalse(stripped.startswith("- {"),
                              f"Found inline dict in YAML output: {line!r}")
-        # Block format: host key must appear on its own line under dsn:
-        self.assertRegex(yaml_text, r"- host: \S",
-                         "DSN host not found in block format (expected '- host: ...')")
+        self.assertRegex(yaml_text, r"- host: proxysql2",
+                         "DSN host not found in block format (expected '- host: proxysql2')")
+        parsed = yaml.safe_load(yaml_text)
+        self.assertEqual(parsed["servers"]["ui_block_srv"]["dsn"][0]["port"], 6032)
 
     def test_add_server_with_empty_name_is_rejected_or_ignored(self):
         """A server submitted with an empty name must not appear in the saved config.
@@ -552,6 +565,132 @@ class TestYamlValueEscaping(unittest.TestCase):
                          "adhoc SQL with comma+quotes did not round-trip intact")
         self.assertEqual(report["title"], 'Tricky, "quoted" report',
                          "adhoc title with comma+quotes did not round-trip intact")
+
+    def test_multiline_sql_round_trips(self):
+        """Regression: multiline SQL in adhoc_report previously emitted unquoted
+        raw newlines, causing YAML validation to reject the save."""
+        multiline_sql = "SELECT variable_name\nFROM global_variables\nLIMIT 5"
+        form_data = {
+            "global_default_server": SERVER,
+            "server_count": "1",
+            "server_0_name": SERVER,
+            "server_0_dsn_count": "1",
+            "server_0_dsn_0_host": "proxysql2",
+            "server_0_dsn_0_user": "radmin",
+            "server_0_dsn_0_passwd": "radmin",
+            "server_0_dsn_0_port": "6032",
+            "server_0_dsn_0_db": "main",
+            "auth_admin_user": USERNAME,
+            "auth_admin_password": PASSWORD,
+            "flask_SECRET_KEY": "12345678901234567890",
+            "misc_adhoc_report_count": "1",
+            "misc_adhoc_report_0_title": "Multiline report",
+            "misc_adhoc_report_0_info": "line one\nline two",
+            "misc_adhoc_report_0_sql": multiline_sql,
+        }
+        resp = self.s.post_form("/settings/ui_save/", form_data)
+        self.assertTrue(resp.json().get("success"), resp.text)
+        cfg = yaml.safe_load(self.s.get("/settings/export/").json()["yaml"])
+        self.assertEqual(cfg["misc"]["adhoc_report"][0]["sql"], multiline_sql)
+        self.assertEqual(cfg["misc"]["adhoc_report"][0]["info"], "line one\nline two")
+
+
+class TestUiSavePreservesSkipVariables(unittest.TestCase):
+    """Regression: saving via /settings/ui_save/ previously wiped global.config_diff_skip_variable."""
+
+    def setUp(self):
+        self.s = ProxyWebSession()
+        self.s.login()
+        body = self.s.get("/settings/export/").json()
+        self.assertTrue(body.get("success"), body.get("error"))
+        self._original_yaml = body["yaml"]
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        self.s.session.post(
+            f"{BASE_URL}/settings/save/",
+            data={"settings": self._original_yaml, "_csrf_token": self.s.csrf_token},
+            timeout=10,
+        )
+
+    def test_ui_save_preserves_existing_skip_variables_when_omitted(self):
+        # Seed skip variables first
+        res = self.s.post_json("/api/update_config_skip_variables",
+                               {"skip_variables": ["mysql-server_capabilities", "pgsql-interfaces"]}).json()
+        self.assertTrue(res.get("success"), res)
+
+        # Save from UI form without global_skip_variables_submitted
+        form_data = {
+            "global_default_server": SERVER,
+            "server_count": "1",
+            "server_0_name": SERVER,
+            "server_0_dsn_count": "1",
+            "server_0_dsn_0_host": "proxysql2",
+            "server_0_dsn_0_user": "radmin",
+            "server_0_dsn_0_passwd": "radmin",
+            "server_0_dsn_0_port": "6032",
+            "server_0_dsn_0_db": "main",
+            "auth_admin_user": USERNAME,
+            "auth_admin_password": PASSWORD,
+            "flask_SECRET_KEY": "12345678901234567890",
+        }
+        save_resp = self.s.post_form("/settings/ui_save/", form_data).json()
+        self.assertTrue(save_resp.get("success"), save_resp)
+
+        cfg = yaml.safe_load(self.s.get("/settings/export/").json()["yaml"])
+        self.assertEqual(cfg["global"].get("config_diff_skip_variable"),
+                         ["mysql-server_capabilities", "pgsql-interfaces"])
+
+    def test_ui_save_updates_skip_variables_when_submitted(self):
+        form_data = {
+            "global_default_server": SERVER,
+            "global_skip_variables_submitted": "1",
+            "global_skip_variables_0": "admin-version",
+            "global_skip_variables_2": "mysql-threads",
+            "server_count": "1",
+            "server_0_name": SERVER,
+            "server_0_dsn_count": "1",
+            "server_0_dsn_0_host": "proxysql2",
+            "server_0_dsn_0_user": "radmin",
+            "server_0_dsn_0_passwd": "radmin",
+            "server_0_dsn_0_port": "6032",
+            "server_0_dsn_0_db": "main",
+            "auth_admin_user": USERNAME,
+            "auth_admin_password": PASSWORD,
+            "flask_SECRET_KEY": "12345678901234567890",
+        }
+        save_resp = self.s.post_form("/settings/ui_save/", form_data).json()
+        self.assertTrue(save_resp.get("success"), save_resp)
+
+        cfg = yaml.safe_load(self.s.get("/settings/export/").json()["yaml"])
+        self.assertEqual(cfg["global"].get("config_diff_skip_variable"),
+                         ["admin-version", "mysql-threads"])
+
+
+class TestSettingsTestConnection(unittest.TestCase):
+    """POST /settings/test_connection/ validates a ProxySQL DSN from Settings UI."""
+
+    def setUp(self):
+        self.s = ProxyWebSession()
+        self.s.login()
+        self.s.get("/settings/edit/")
+
+    def test_valid_dsn_succeeds(self):
+        body = self.s.post_json("/settings/test_connection/", {
+            "host": "proxysql2", "port": "6032",
+            "user": "radmin", "passwd": "radmin", "db": "main",
+        }).json()
+        self.assertTrue(body.get("success"), body.get("error"))
+        self.assertIn("proxysql2:6032", body.get("message", ""))
+
+    def test_unreachable_dsn_fails_without_leaking_password(self):
+        secret = "super-secret-probe-pass"
+        body = self.s.post_json("/settings/test_connection/", {
+            "host": "unreachable-host.invalid", "port": "6032",
+            "user": "radmin", "passwd": secret, "db": "main",
+        }).json()
+        self.assertFalse(body.get("success"))
+        self.assertNotIn(secret, str(body))
 
 
 class TestExportTimestampedFilename(unittest.TestCase):

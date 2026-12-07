@@ -1,4 +1,8 @@
-.PHONY: up down test test-keep logs shell-proxysql shell-mysql clean
+.PHONY: up down test test-keep test-unit logs shell-proxysql shell-mysql clean
+
+# Fast local unit tests (no Docker required)
+test-unit:
+	cd .. && python3 -m unittest discover -s test/unit -v
 
 # Bring the stack up in the background (waits for all healthchecks to pass)
 up:

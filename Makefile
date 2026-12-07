@@ -1,5 +1,4 @@
 basedir = /usr/local/proxyweb
-secret_key=$(shell cat /dev/urandom | tr -dc 'a-zA-Z0-9' | fold -w 16 | head -n 1)
 
 # Build configuration — override on the command line as needed:
 #   PLATFORM  target architecture (default: linux/amd64)
@@ -42,26 +41,40 @@ proxyweb-destroy:
 proxyweb-sync:
 	./sync_to_container.sh
 
+.PHONY: install uninstall proxyweb-start proxyweb-stop test-unit
+
 install:
-	useradd -s /bin/false -d $(basedir)  proxyweb
-	apt update && apt install python3-pip python3-venv -y
-	mkdir -p $(basedir)/
-	cp -r . $(basedir)/
-	chown -R proxyweb  $(basedir)/config/
-	sed -i "s/12345678901234567890/${secret_key}/" ${basedir}/config/config.yml
-	python3 -m venv $(basedir)/
-	$(basedir)/bin/pip3 install -r $(basedir)/requirements.txt
-	cp misc/proxyweb.service /etc/systemd/system/
+	@test "$$(id -u)" -eq 0 || { echo "Error: 'make install' must be run as root (e.g. sudo make install)" >&2; exit 1; }
+	id -u proxyweb >/dev/null 2>&1 || useradd -r -U -s /usr/sbin/nologin -d $(basedir) -M proxyweb
+	DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y python3-venv default-mysql-client
+	mkdir -p $(basedir)/config $(basedir)/data/history
+	cp app.py mdb.py oidc.py wsgi.py requirements.txt CHANGELOG.md $(basedir)/
+	rm -rf $(basedir)/templates $(basedir)/static
+	cp -r templates static $(basedir)/
+	if [ ! -f $(basedir)/config/config.yml ]; then \
+		cp config/config.yml $(basedir)/config/config.yml; \
+	fi
+	if grep -Eq '^[[:space:]]+SECRET_KEY: 12345678901234567890[[:space:]]*$$' $(basedir)/config/config.yml; then \
+		secret_key=$$(python3 -c 'import secrets; print(secrets.token_hex(16))'); \
+		sed -i -E "s|^([[:space:]]+SECRET_KEY:) 12345678901234567890[[:space:]]*$$|\1 $${secret_key}|" $(basedir)/config/config.yml; \
+	fi
+	chown -R proxyweb:$$(id -gn proxyweb) $(basedir)/config $(basedir)/data
+	chmod 600 $(basedir)/config/config.yml
+	python3 -m venv $(basedir)
+	$(basedir)/bin/pip3 install --upgrade -r $(basedir)/requirements.txt
+	cp misc/proxyweb.service /etc/systemd/system/proxyweb.service
 	systemctl daemon-reload
 	systemctl enable proxyweb
-	systemctl start proxyweb
-	systemctl status proxyweb
+	systemctl restart proxyweb
+	systemctl --no-pager status proxyweb
 
 uninstall:
+	@test "$$(id -u)" -eq 0 || { echo "Error: 'make uninstall' must be run as root (e.g. sudo make uninstall)" >&2; exit 1; }
 	-systemctl stop proxyweb
 	-systemctl disable proxyweb
+	-rm -f /etc/systemd/system/proxyweb.service
+	-systemctl daemon-reload
 	-userdel proxyweb
-	-rm /etc/systemd/system/proxyweb.service
 	-rm -rf $(basedir)
 
 proxyweb-start:
@@ -69,4 +82,8 @@ proxyweb-start:
 
 proxyweb-stop:
 	systemctl stop proxyweb
+
+test-unit:
+	python3 -m unittest discover -s test/unit -v
+
 

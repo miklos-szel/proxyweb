@@ -169,16 +169,18 @@
 
     /* Unified Table Styles */
     .unified-table-wrapper {
-        overflow-x: auto;
+        overflow: auto;
+        max-height: 75vh;
         background: white;
         padding: 1.5rem;
     }
 
     .unified-config-table {
         width: 100%;
-        border-collapse: collapse;
+        border-collapse: separate;
+        border-spacing: 0;
         font-size: 0.9rem;
-        border: 2px solid #94a3b8;
+        border: 1px solid #94a3b8;
         overflow: visible;
     }
 
@@ -188,7 +190,8 @@
         padding: 0.875rem;
         text-align: left;
         font-weight: 600;
-        border: 2px solid #cbd5e1;
+        border-right: 1px solid #cbd5e1;
+        border-bottom: 2px solid #cbd5e1;
         position: sticky;
         top: 0;
         z-index: 10;
@@ -196,7 +199,8 @@
 
     .unified-config-table td {
         padding: 0.75rem 0.875rem;
-        border: 2px solid #cbd5e1;
+        border-right: 1px solid #cbd5e1;
+        border-bottom: 1px solid #cbd5e1;
         color: #1e293b;
         white-space: nowrap;
     }
@@ -207,11 +211,19 @@
         white-space: nowrap;
     }
 
-    .unified-config-table td.cell-diff {
-        background: #fef3c7;
-        font-weight: 600;
-        border-left: 3px solid #f59e0b;
-        border-right: 3px solid #f59e0b;
+    .skip-var-inline-btn {
+        background: transparent;
+        border: none;
+        color: #94a3b8;
+        padding: 0 0.25rem;
+        margin-left: 0.4rem;
+        cursor: pointer;
+        font-size: 0.8rem;
+        transition: color 0.15s ease;
+    }
+
+    .skip-var-inline-btn:hover {
+        color: #dc2626;
     }
 
     .unified-config-table th.presence-col {
@@ -418,34 +430,61 @@
 
 <script>
 window.configDiffServer = {{ server | tojson }};
+window.configDiffCanEdit = {{ (not session.get('read_only', False) and session.get('role') != 'readonly') | tojson }};
+window.configDiffProtocols = {{ (protocols or ['mysql']) | tojson }};
 
 document.addEventListener('DOMContentLoaded', function() {
     loadConfigDiff();
 });
 
-// Map table names to ProxySQL component names (only tables with valid LOAD/SAVE commands)
+// Map table names to ProxySQL component names (array when a table spans modules)
 const TABLE_TO_COMPONENT = {
-    'mysql_servers': 'MYSQL SERVERS',
-    'mysql_replication_hostgroups': 'MYSQL SERVERS',
-    'mysql_users': 'MYSQL USERS',
-    'mysql_query_rules': 'MYSQL QUERY RULES',
-    'mysql_variables': 'MYSQL VARIABLES',
-    'admin_variables': 'ADMIN VARIABLES',
-    'global_variables': 'ADMIN VARIABLES',
-    'proxysql_servers': 'PROXYSQL SERVERS',
-    'scheduler': 'SCHEDULER'
+    'mysql_servers': ['MYSQL SERVERS'],
+    'mysql_replication_hostgroups': ['MYSQL SERVERS'],
+    'mysql_group_replication_hostgroups': ['MYSQL SERVERS'],
+    'mysql_galera_hostgroups': ['MYSQL SERVERS'],
+    'mysql_aws_aurora_hostgroups': ['MYSQL SERVERS'],
+    'mysql_users': ['MYSQL USERS'],
+    'mysql_query_rules': ['MYSQL QUERY RULES'],
+    'mysql_variables': ['MYSQL VARIABLES'],
+    'pgsql_servers': ['PGSQL SERVERS'],
+    'pgsql_users': ['PGSQL USERS'],
+    'pgsql_query_rules': ['PGSQL QUERY RULES'],
+    'pgsql_variables': ['PGSQL VARIABLES'],
+    'admin_variables': ['ADMIN VARIABLES'],
+    'global_variables': null, // resolved dynamically per server protocol
+    'proxysql_servers': ['PROXYSQL SERVERS'],
+    'scheduler': ['SCHEDULER'],
+    'restapi_routes': ['RESTAPI']
 };
 
-// Valid components for global commands
-const VALID_COMPONENTS = [
-    'MYSQL USERS',
-    'MYSQL SERVERS',
-    'MYSQL QUERY RULES',
-    'MYSQL VARIABLES',
-    'ADMIN VARIABLES',
-    'PROXYSQL SERVERS',
-    'SCHEDULER'
-];
+function getGlobalComponents() {
+    const protos = Array.isArray(window.configDiffProtocols) && window.configDiffProtocols.length
+        ? window.configDiffProtocols
+        : ['mysql'];
+    const components = [];
+    if (protos.includes('mysql')) {
+        components.push('MYSQL USERS', 'MYSQL SERVERS', 'MYSQL QUERY RULES', 'MYSQL VARIABLES');
+    }
+    if (protos.includes('pgsql')) {
+        components.push('PGSQL USERS', 'PGSQL SERVERS', 'PGSQL QUERY RULES', 'PGSQL VARIABLES');
+    }
+    components.push('ADMIN VARIABLES', 'PROXYSQL SERVERS', 'SCHEDULER');
+    return components;
+}
+
+function getComponentsForTable(tableName) {
+    if (tableName === 'global_variables') {
+        const protos = Array.isArray(window.configDiffProtocols) && window.configDiffProtocols.length
+            ? window.configDiffProtocols
+            : ['mysql'];
+        const comps = ['ADMIN VARIABLES'];
+        if (protos.includes('mysql')) comps.push('MYSQL VARIABLES');
+        if (protos.includes('pgsql')) comps.push('PGSQL VARIABLES');
+        return comps;
+    }
+    return TABLE_TO_COMPONENT[tableName] || null;
+}
 
 function loadConfigDiff() {
     // Show loading state
@@ -464,7 +503,7 @@ function loadConfigDiff() {
             'X-CSRF-Token': getCsrfToken(),
         }
     })
-    .then(response => response.json())
+    .then(parseJsonResponse)
     .then(data => {
         if (data.success) {
             displayDiff(data.diff);
@@ -479,10 +518,8 @@ function loadConfigDiff() {
 }
 
 function executeProxySQLCommandAndRefresh(title, sql) {
-    // executeProxySQLCommand comes from base.html, which every page extends.
-    executeProxySQLCommand(title, sql);
-    // Refresh after 3 seconds to allow command to complete
-    setTimeout(loadConfigDiff, 3000);
+    // Refresh only after the user confirms AND the command succeeds.
+    executeProxySQLCommand(title, sql, loadConfigDiff);
 }
 
 function displayDiff(diffData) {
@@ -497,9 +534,10 @@ function displayDiff(diffData) {
     // which tables actually count as changed.
     document.getElementById('total-tables').textContent = diffData.summary.total_tables;
 
-    // Build global actions
-    let html = `
-        <div class="global-actions">
+    // Build global actions (mutating controls hidden for read-only users/servers)
+    let html = '<div class="global-actions">';
+    if (window.configDiffCanEdit) {
+        html += `
             <button class="btn-action btn-action-runtime" onclick="executeGlobalCommand('LOAD TO RUNTIME')">
                 <i class="fas fa-play-circle"></i>
                 Load All to Runtime
@@ -511,17 +549,21 @@ function displayDiff(diffData) {
             <button class="btn-action btn-action-load-disk" onclick="executeGlobalCommand('LOAD FROM DISK')">
                 <i class="fas fa-download"></i>
                 Load All from Disk
-            </button>
-            <button class="btn-action btn-action-refresh" id="refresh-diff-btn" onclick="loadConfigDiff()">
-                <i class="fas fa-sync-alt"></i>
-                Refresh Diff
-            </button>
+            </button>`;
+    }
+    html += `
+        <button class="btn-action btn-action-refresh" id="refresh-diff-btn" onclick="loadConfigDiff()">
+            <i class="fas fa-sync-alt"></i>
+            Refresh Diff
+        </button>`;
+    if (window.configDiffCanEdit) {
+        html += `
             <button class="btn-action btn-action-secondary" onclick="showSkipVariablesModal()">
                 <i class="fas fa-cog"></i>
                 Skip Variables (${window.configDiffSkipVariables.length})
-            </button>
-        </div>
-    `;
+            </button>`;
+    }
+    html += '</div>';
 
     // Build table comparisons - only show tables with differences
     let actualTablesWithDiff = 0;
@@ -579,39 +621,50 @@ function displayDiff(diffData) {
         html += buildUnifiedTable(table.table_name, unifiedRows, table);
         html += '</div>';
 
-        // Add action buttons
-        const component = TABLE_TO_COMPONENT[table.table_name];
-        if (component) {
-            html += `
-                <div class="action-buttons">
-                    <button class="btn-action btn-action-runtime"
-                            onclick="executeTableCommand('${escapeAttr(table.table_name)}', 'LOAD TO RUNTIME')">
-                        <i class="fas fa-play-circle"></i>
-                        Load to Runtime
-                    </button>
-                    <button class="btn-action btn-action-disk"
-                            onclick="executeTableCommand('${escapeAttr(table.table_name)}', 'SAVE TO DISK')">
-                        <i class="fas fa-save"></i>
-                        Save to Disk
-                    </button>
-                    <button class="btn-action btn-action-load-disk"
-                            onclick="executeTableCommand('${escapeAttr(table.table_name)}', 'LOAD FROM DISK')">
-                        <i class="fas fa-download"></i>
-                        Load from Disk
-                    </button>
-                </div>`;
-        } else {
-            html += `
-                <div class="action-buttons">
-                    <div style="padding: 0.75rem; color: #64748b; font-style: italic;">
-                        <i class="fas fa-info-circle"></i>
-                        No direct LOAD/SAVE commands available for this table
-                    </div>
-                </div>`;
+        // Add action buttons (only when editable)
+        const components = getComponentsForTable(table.table_name);
+        if (window.configDiffCanEdit) {
+            if (components && components.length) {
+                html += `
+                    <div class="action-buttons">
+                        <button class="btn-action btn-action-runtime"
+                                onclick="executeTableCommand('${escapeAttr(table.table_name)}', 'LOAD TO RUNTIME')">
+                            <i class="fas fa-play-circle"></i>
+                            Load to Runtime
+                        </button>
+                        <button class="btn-action btn-action-disk"
+                                onclick="executeTableCommand('${escapeAttr(table.table_name)}', 'SAVE TO DISK')">
+                            <i class="fas fa-save"></i>
+                            Save to Disk
+                        </button>
+                        <button class="btn-action btn-action-load-disk"
+                                onclick="executeTableCommand('${escapeAttr(table.table_name)}', 'LOAD FROM DISK')">
+                            <i class="fas fa-download"></i>
+                            Load from Disk
+                        </button>
+                    </div>`;
+            } else {
+                html += `
+                    <div class="action-buttons">
+                        <div style="padding: 0.75rem; color: #64748b; font-style: italic;">
+                            <i class="fas fa-info-circle"></i>
+                            No direct LOAD/SAVE commands available for this table
+                        </div>
+                    </div>`;
+            }
         }
 
         html += '</div>';
     });
+
+    if (actualTablesWithDiff === 0 && unreadableTables === 0) {
+        html += `
+            <div class="alert alert-success text-center my-3" role="status">
+                <i class="fas fa-check-circle me-2"></i>
+                <strong>All configuration layers are in sync!</strong>
+                No differences detected across Disk, Memory, and Runtime.
+            </div>`;
+    }
 
     container.innerHTML = html;
 
@@ -756,15 +809,22 @@ function buildUnifiedRows(table) {
         return signatures.some(sig => sig !== signatures[0]);
     }
 
-    // Helper to add rows to map
+    // Helper to add rows to map. If a single layer contains multiple rows with
+    // the same identity key (e.g. split frontend/backend rows in mysql_users
+    // whose SQLite PK is (username, backend)), disambiguate the extra rows so
+    // they are displayed rather than silently overwritten.
     function addRows(rows, layer) {
+        const seenInLayer = new Map();
         rows.forEach(row => {
             // Skip rows in the skip list
             if (shouldSkipRow(row)) {
                 return;
             }
 
-            const key = getRowKey(row);
+            const baseKey = getRowKey(row);
+            const count = seenInLayer.get(baseKey) || 0;
+            seenInLayer.set(baseKey, count + 1);
+            const key = count === 0 ? baseKey : `${baseKey}#${count}`;
 
             if (!rowMap.has(key)) {
                 rowMap.set(key, {
@@ -1030,7 +1090,10 @@ function buildUnifiedTable(tableName, rows, tableData) {
 
                     const notInAllLayers = !(row.disk && row.memory && (row.runtime || runtimeNA));
                     const cellClass = (colInfo.hasDifference || (identCols.has(col) && notInAllLayers)) ? 'data-cell cell-diff' : 'data-cell';
-                    html += `<td class="${cellClass}">${escapeHtml(envValue)}</td>`;
+                    const skipBtn = (col === 'variable_name' && window.configDiffCanEdit && envValue)
+                        ? `<button type="button" class="skip-var-inline-btn" onclick="quickSkipVariable('${escapeAttr(envValue)}')" title="Add ${escapeAttr(envValue)} to skip list" aria-label="Skip ${escapeAttr(envValue)}"><i class="fas fa-eye-slash"></i></button>`
+                        : '';
+                    html += `<td class="${cellClass}">${escapeHtml(envValue)}${skipBtn}</td>`;
                 });
 
                 html += '</tr>';
@@ -1059,7 +1122,11 @@ function buildUnifiedTable(tableName, rows, tableData) {
                 const colInfo = columnDifferences[col];
                 const notInAllLayers = !(row.disk && row.memory && (row.runtime || runtimeNA));
                 const cellClass = (identCols.has(col) && notInAllLayers) ? 'data-cell cell-diff' : 'data-cell';
-                html += `<td class="${cellClass}">${escapeHtml(colInfo.displayValue || '')}</td>`;
+                const val = colInfo.displayValue || '';
+                const skipBtn = (col === 'variable_name' && window.configDiffCanEdit && val)
+                    ? `<button type="button" class="skip-var-inline-btn" onclick="quickSkipVariable('${escapeAttr(val)}')" title="Add ${escapeAttr(val)} to skip list" aria-label="Skip ${escapeAttr(val)}"><i class="fas fa-eye-slash"></i></button>`
+                    : '';
+                html += `<td class="${cellClass}">${escapeHtml(val)}${skipBtn}</td>`;
             });
 
             html += '</tr>';
@@ -1071,18 +1138,18 @@ function buildUnifiedTable(tableName, rows, tableData) {
 }
 
 function executeTableCommand(tableName, commandType) {
-    const component = TABLE_TO_COMPONENT[tableName] || tableName.toUpperCase();
+    const components = getComponentsForTable(tableName) || [tableName.toUpperCase()];
     let sql = '';
     let title = '';
 
     if (commandType === 'LOAD TO RUNTIME') {
-        sql = `LOAD ${component} TO RUNTIME;`;
+        sql = components.map(c => `LOAD ${c} TO RUNTIME;`).join('\n');
         title = `Load ${tableName} to Runtime`;
     } else if (commandType === 'SAVE TO DISK') {
-        sql = `SAVE ${component} TO DISK;`;
+        sql = components.map(c => `SAVE ${c} TO DISK;`).join('\n');
         title = `Save ${tableName} to Disk`;
     } else if (commandType === 'LOAD FROM DISK') {
-        sql = `LOAD ${component} FROM DISK;`;
+        sql = components.map(c => `LOAD ${c} FROM DISK;`).join('\n');
         title = `Load ${tableName} from Disk`;
     }
 
@@ -1090,17 +1157,18 @@ function executeTableCommand(tableName, commandType) {
 }
 
 function executeGlobalCommand(commandType) {
+    const components = getGlobalComponents();
     let sql = '';
     let title = '';
 
     if (commandType === 'LOAD TO RUNTIME') {
-        sql = VALID_COMPONENTS.map(c => `LOAD ${c} TO RUNTIME;`).join('\n');
+        sql = components.map(c => `LOAD ${c} TO RUNTIME;`).join('\n');
         title = 'Load All to Runtime';
     } else if (commandType === 'SAVE TO DISK') {
-        sql = VALID_COMPONENTS.map(c => `SAVE ${c} TO DISK;`).join('\n');
+        sql = components.map(c => `SAVE ${c} TO DISK;`).join('\n');
         title = 'Save All to Disk';
     } else if (commandType === 'LOAD FROM DISK') {
-        sql = VALID_COMPONENTS.map(c => `LOAD ${c} FROM DISK;`).join('\n');
+        sql = components.map(c => `LOAD ${c} FROM DISK;`).join('\n');
         title = 'Load All from Disk';
     }
 
@@ -1108,9 +1176,10 @@ function executeGlobalCommand(commandType) {
 }
 
 function escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
+    return String(text ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
 }
 
 // escapeHtml() does not escape quotes, so it is unsafe inside quoted HTML
@@ -1130,23 +1199,36 @@ function displayError(message) {
     `;
 }
 
-function showSkipVariablesModal() {
-    const skipVars = window.configDiffSkipVariables || [];
-    const listHtml = skipVars.map((v, idx) => `
+let skipVariablesKeyListener = null;
+let skipVariablesDraft = [];
+
+function quickSkipVariable(varName) {
+    const nextList = [...(window.configDiffSkipVariables || [])];
+    if (nextList.includes(varName)) return;
+    nextList.push(varName);
+    persistSkipVariables(nextList, `Skipped variable '${varName}'`);
+}
+
+function showSkipVariablesModal(preserveDraft = false) {
+    closeSkipVariablesModal();
+    if (!preserveDraft) {
+        skipVariablesDraft = [...(window.configDiffSkipVariables || [])];
+    }
+    const listHtml = skipVariablesDraft.map((v, idx) => `
         <div style="display: flex; align-items: center; gap: 0.5rem; padding: 0.5rem; background: #f8f9fa; border-radius: 4px; margin-bottom: 0.5rem;">
             <code style="flex: 1; font-size: 0.9rem;">${escapeHtml(v)}</code>
-            <button onclick="removeSkipVariable(${idx})" aria-label="Remove ${escapeAttr(v)} from skip list" style="padding: 0.25rem 0.5rem; background: #dc2626; color: white; border: none; border-radius: 4px; cursor: pointer;">
+            <button type="button" onclick="removeSkipVariable(${idx})" aria-label="Remove ${escapeAttr(v)} from skip list" style="padding: 0.25rem 0.5rem; background: #dc2626; color: white; border: none; border-radius: 4px; cursor: pointer;">
                 <i class="fas fa-times"></i>
             </button>
         </div>
     `).join('');
 
     const modalHtml = `
-        <div id="skip-variables-modal" role="dialog" aria-modal="true" aria-labelledby="skip-variables-title" style="position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.5); z-index: 1000; display: flex; align-items: center; justify-content: center;">
+        <div id="skip-variables-modal" role="dialog" aria-modal="true" aria-labelledby="skip-variables-title" style="position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.5); z-index: 1060; display: flex; align-items: center; justify-content: center;">
             <div style="background: white; border-radius: 8px; padding: 2rem; max-width: 600px; width: 90%; max-height: 80vh; overflow-y: auto;">
                 <h3 id="skip-variables-title" style="margin: 0 0 1rem 0; display: flex; align-items: center; justify-content: space-between;">
                     <span><i class="fas fa-cog"></i> Skip Variables Configuration</span>
-                    <button onclick="closeSkipVariablesModal()" aria-label="Close" style="background: none; border: none; font-size: 1.5rem; cursor: pointer; color: #64748b;">×</button>
+                    <button type="button" onclick="closeSkipVariablesModal()" aria-label="Close" style="background: none; border: none; font-size: 1.5rem; cursor: pointer; color: #64748b;">×</button>
                 </h3>
                 <p style="color: #64748b; font-size: 0.9rem; margin-bottom: 1rem;">
                     Variables in this list will be ignored when comparing configuration differences.
@@ -1156,15 +1238,15 @@ function showSkipVariablesModal() {
                 </div>
                 <div style="display: flex; gap: 0.5rem; margin-top: 1rem;">
                     <input type="text" id="new-skip-variable" placeholder="variable_name (e.g., mysql-server_capabilities)" style="flex: 1; padding: 0.5rem; border: 1px solid #e0e0e0; border-radius: 4px;">
-                    <button onclick="addSkipVariable()" style="padding: 0.5rem 1rem; background: #10b981; color: white; border: none; border-radius: 4px; cursor: pointer; font-weight: 600;">
+                    <button type="button" onclick="addSkipVariable()" style="padding: 0.5rem 1rem; background: #10b981; color: white; border: none; border-radius: 4px; cursor: pointer; font-weight: 600;">
                         <i class="fas fa-plus"></i> Add
                     </button>
                 </div>
                 <div style="margin-top: 1.5rem; padding-top: 1rem; border-top: 1px solid #e0e0e0; display: flex; gap: 0.5rem; justify-content: flex-end;">
-                    <button onclick="closeSkipVariablesModal()" style="padding: 0.5rem 1rem; background: #e0e0e0; border: none; border-radius: 4px; cursor: pointer;">
+                    <button type="button" onclick="closeSkipVariablesModal()" style="padding: 0.5rem 1rem; background: #e0e0e0; border: none; border-radius: 4px; cursor: pointer;">
                         Cancel
                     </button>
-                    <button onclick="saveSkipVariables()" style="padding: 0.5rem 1rem; background: #3b82f6; color: white; border: none; border-radius: 4px; cursor: pointer; font-weight: 600;">
+                    <button type="button" onclick="saveSkipVariables()" style="padding: 0.5rem 1rem; background: #3b82f6; color: white; border: none; border-radius: 4px; cursor: pointer; font-weight: 600;">
                         <i class="fas fa-save"></i> Save to Config
                     </button>
                 </div>
@@ -1176,7 +1258,15 @@ function showSkipVariablesModal() {
 
     // Move focus into the dialog and support Escape to close
     const input = document.getElementById('new-skip-variable');
-    if (input) input.focus();
+    if (input) {
+        input.focus();
+        input.addEventListener('keydown', function(ev) {
+            if (ev.key === 'Enter') {
+                ev.preventDefault();
+                addSkipVariable();
+            }
+        });
+    }
     skipVariablesKeyListener = function(event) {
         if (event.key === 'Escape') {
             closeSkipVariablesModal();
@@ -1184,8 +1274,6 @@ function showSkipVariablesModal() {
     };
     document.addEventListener('keydown', skipVariablesKeyListener);
 }
-
-let skipVariablesKeyListener = null;
 
 function closeSkipVariablesModal() {
     const modal = document.getElementById('skip-variables-modal');
@@ -1199,24 +1287,21 @@ function closeSkipVariablesModal() {
 }
 
 function removeSkipVariable(index) {
-    window.configDiffSkipVariables.splice(index, 1);
-    closeSkipVariablesModal();
-    showSkipVariablesModal();
+    skipVariablesDraft.splice(index, 1);
+    showSkipVariablesModal(true);
 }
 
 function addSkipVariable() {
     const input = document.getElementById('new-skip-variable');
     const value = input.value.trim();
-    if (value && !window.configDiffSkipVariables.includes(value)) {
-        window.configDiffSkipVariables.push(value);
+    if (value && !skipVariablesDraft.includes(value)) {
+        skipVariablesDraft.push(value);
         input.value = '';
-        closeSkipVariablesModal();
-        showSkipVariablesModal();
+        showSkipVariablesModal(true);
     }
 }
 
-function saveSkipVariables() {
-    // Save to backend (config.yml)
+function persistSkipVariables(skipList, successMessage) {
     fetch('/api/update_config_skip_variables', {
         method: 'POST',
         headers: {
@@ -1224,15 +1309,16 @@ function saveSkipVariables() {
             'X-CSRF-Token': getCsrfToken(),
         },
         body: JSON.stringify({
-            skip_variables: window.configDiffSkipVariables
+            skip_variables: skipList
         })
     })
-    .then(response => response.json())
+    .then(parseJsonResponse)
     .then(data => {
         if (data.success) {
-            showNotification('Skip variables saved successfully!', 'success');
+            window.configDiffSkipVariables = [...skipList];
+            showNotification(successMessage || 'Skip variables saved successfully!', 'success');
             closeSkipVariablesModal();
-            loadConfigDiff(); // Reload to apply changes
+            loadConfigDiff();
         } else {
             showNotification('Error saving skip variables: ' + (data.error || 'Unknown error'), 'error');
         }
@@ -1240,6 +1326,10 @@ function saveSkipVariables() {
     .catch(error => {
         showNotification('Error saving skip variables: ' + error.message, 'error');
     });
+}
+
+function saveSkipVariables() {
+    persistSkipVariables(skipVariablesDraft, 'Skip variables saved successfully!');
 }
 </script>
 {% endblock %}

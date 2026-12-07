@@ -61,27 +61,54 @@ def inject_version():
 config = "config/config.yml"
 
 
+def _get_request_config():
+    """Return the env-overridden config memoised for the current request.
+
+    Avoids calling os.stat() + copy.deepcopy() + _apply_env_overrides() 6-10
+    times per HTTP request while still reflecting saves immediately (cleared
+    in _backup_and_write_config).
+    """
+    if '_req_config' not in g:
+        g._req_config = mdb.get_config(config)
+    return g._req_config
+
+
 @app.context_processor
 def inject_prod_warning():
     try:
-        enabled = bool(mdb.get_config(config).get('global', {}).get('prod_warning', False))
+        enabled = bool(_get_request_config().get('global', {}).get('prod_warning', False))
     except Exception:
         enabled = False
     return {'prod_warning_enabled': enabled}
 
 
 @app.context_processor
-def inject_admin_quick_queries():
-    """Per-module LOAD/SAVE menus for the SQL editor's Quick Queries.
+def inject_nav_context():
+    """Provide navbar/editor metadata from per-request `g` instead of the
+    4 KB client-side session cookie."""
+    def admin_misc_commands():
+        if 'misc_commands' not in g:
+            g.misc_commands = mdb.admin_misc_commands(g.get('nav_protocols'))
+        return g.misc_commands
 
-    Only the protocol names are kept in the session (``_prime_session``); the
-    menus themselves are rebuilt per render to keep the cookie small.
-    """
+    return {
+        'nav_dblist': g.get('nav_dblist', {}),
+        'nav_servers': g.get('nav_servers', []),
+        'nav_misc': g.get('nav_misc', {}),
+        'nav_history': g.get('nav_history', []),
+        'nav_protocols': g.get('nav_protocols'),
+        'admin_misc_commands': admin_misc_commands,
+        'current_user_label': session.get('sso_user') or session.get('role') or '',
+    }
+
+
+@app.context_processor
+def inject_admin_quick_queries():
+    """Per-module LOAD/SAVE menus for the SQL editor's Quick Queries."""
     def admin_quick_queries():
         # Memoised per request: the template calls this twice (menu + JS vars).
         if 'quick_queries' not in g:
-            protocols = (session.get('quick_query_protocols') or {}).get(session.get('server'))
-            g.quick_queries = mdb.admin_quick_queries(protocols)
+            g.quick_queries = mdb.admin_quick_queries(g.get('nav_protocols'))
         return g.quick_queries
     return {'admin_quick_queries': admin_quick_queries}
 
@@ -97,6 +124,7 @@ def _backup_and_write_config(yaml_content):
     # get_config() caches the parse keyed by (mtime, size); drop it explicitly
     # so a save is visible even within one filesystem timestamp tick.
     mdb.invalidate_config_cache(config)
+    g.pop('_req_config', None)
 
 
 def _log_api_request(endpoint, params):
@@ -312,47 +340,37 @@ def _row_write_rejection(server, table):
 
 
 def _prime_session(server, database=None, table=None, refresh_dblist=False):
-    """Populate the session state that every navbar-rendering template needs.
+    """Populate the per-request navbar context (on ``g``) and lightweight
+    scalar session state needed by templates.
 
-    ``list_dbs.html`` — which every page extends — reads ``server``, ``servers``,
-    ``dblist``, ``misc``, ``read_only`` and ``history``. Routes that rendered a
-    page without first filling these returned a 500 on any session that had not
-    been through ``/`` (a bookmarked URL, a session that outlived a restart).
-
-    ``refresh_dblist`` re-reads the table list even when it is already cached in
-    the session. The landing page passes it so that a ``hide_tables`` change
-    saved in settings shows up in the nav on the next visit (``TestHideTables``).
+    Bulky data (``dblist``, ``misc``, ``history``, ``servers``,
+    ``quick_query_protocols``) lives on ``g`` / server-side cache instead of
+    the signed Flask cookie so the cookie stays well under 4 KB regardless of
+    how many servers or tables are configured.
     """
+    cfg = _get_request_config()
+    servers = list(cfg.get('servers') or {})
+    server_dbs, protocols = mdb.get_cached_nav_data(g.db, server, refresh=refresh_dblist)
+
+    g.nav_servers = servers
+    g.nav_dblist = server_dbs
+    g.nav_protocols = protocols
+    g.nav_misc = cfg.get('misc') or {}
+    g.nav_history = [e['sql'] for e in mdb.load_query_history(server, limit=10)]
+
+    # Drop any legacy bulky keys from older cookies to keep cookie size small.
+    for stale_key in ('dblist', 'misc', 'history', 'servers', 'quick_query_protocols', 'sql'):
+        session.pop(stale_key, None)
+
     session['server'] = server
-    session['servers'] = mdb.get_servers()
-    dblist = session.get('dblist') or {}
-    if (refresh_dblist or server not in dblist
-            or server not in (session.get('quick_query_protocols') or {})):
-        # An unreachable server leaves the nav empty rather than failing the
-        # page: config diff renders and reports the error from its own request.
-        # The failure is not cached, so the next page load retries.
-        try:
-            dblist.update(mdb.get_all_dbs_and_tables(g.db, server))
-        except ValueError as e:
-            logging.warning("Could not list tables for server %s: %s", server, e)
-            dblist.pop(server, None)
-        else:
-            # Separate try: a failing Quick Queries probe (e.g. a DSN user that
-            # can list tables but not read main.*_servers) must not empty the
-            # nav. The fallback (None → MySQL menus) is cached, not retried.
-            protocols = session.get('quick_query_protocols') or {}
-            try:
-                protocols[server] = mdb.get_quick_query_protocols(g.db, server)
-            except ValueError as e:
-                logging.warning("Could not detect Quick Query protocols for %s: %s", server, e)
-                protocols[server] = None
-            session['quick_query_protocols'] = protocols
-    session['dblist'] = dblist
-    session['misc'] = mdb.get_config(config)['misc']
-    session['read_only'] = mdb.get_read_only(server)
+    server_cfg = (cfg.get('servers') or {}).get(server) or {}
+    if isinstance(server_cfg, dict) and 'read_only' in server_cfg:
+        read_only = bool(server_cfg['read_only'])
+    else:
+        read_only = bool((cfg.get('global') or {}).get('read_only', False))
     if session.get('role') == 'readonly':
-        session['read_only'] = True
-    session['history'] = [e['sql'] for e in mdb.load_query_history(server, limit=10)]
+        read_only = True
+    session['read_only'] = read_only
     if database is not None:
         session['database'] = database
     if table is not None:
@@ -437,9 +455,8 @@ def login():
     Returns:
     	A Flask response: a redirect to the database list on successful authentication, or the rendered login page (login.html) with an optional error message.
     """
-    session.clear()
     message=""
-    cfg = mdb.get_config(config)
+    cfg = _get_request_config()
     auth_cfg = cfg['auth']
     admin_user = auth_cfg['admin_user']
     admin_password = auth_cfg['admin_password']
@@ -454,15 +471,19 @@ def login():
         else:
             username = request.form.get('username') or ''
             password = request.form.get('password') or ''
+            user_b = username.encode('utf-8')
+            pass_b = password.encode('utf-8')
             if (admin_user and admin_password
-                    and hmac.compare_digest(str(admin_user), username)
-                    and hmac.compare_digest(str(admin_password), password)):
+                    and hmac.compare_digest(str(admin_user).encode('utf-8'), user_b)
+                    and hmac.compare_digest(str(admin_password).encode('utf-8'), pass_b)):
+                session.clear()
                 session['logged_in'] = True
                 session['role'] = 'admin'
                 return redirect(url_for('render_list_dbs'))
             elif (readonly_user and readonly_password
-                  and hmac.compare_digest(str(readonly_user), username)
-                  and hmac.compare_digest(str(readonly_password), password)):
+                  and hmac.compare_digest(str(readonly_user).encode('utf-8'), user_b)
+                  and hmac.compare_digest(str(readonly_password).encode('utf-8'), pass_b)):
+                session.clear()
                 session['logged_in'] = True
                 session['role'] = 'readonly'
                 return redirect(url_for('render_list_dbs'))
@@ -537,7 +558,7 @@ def okta_callback():
     state = request.args.get('state') or ''
     expected_state = session.pop('oidc_state', None)
     nonce = session.pop('oidc_nonce', None)
-    if not expected_state or not hmac.compare_digest(expected_state, state):
+    if not expected_state or not hmac.compare_digest(str(expected_state).encode('utf-8'), str(state).encode('utf-8')):
         logging.warning("Okta callback: state missing or mismatched")
         return redirect(url_for('login', sso_error='state'))
 
@@ -648,12 +669,12 @@ def render_change(server, database, table):
     ret = ""
     _require_known_server(server)
     _prime_session(server, database=database, table=table)
-    session['sql'] = request.form.get("sql", "")
+    submitted_sql = request.form.get("sql", "")
 
-    select = _is_read_only_sql(session['sql'])
+    select = _is_read_only_sql(submitted_sql)
     # Non-SELECT statements are mutations: block them for read-only users and
-    # read-only servers. The SQL editor is hidden in the UI for these cases,
-    # but the form endpoint must enforce it independently of the template.
+    # read-only servers. The SQL editor only permits SELECTs in these cases,
+    # and the form endpoint enforces it independently of the template.
     if not select:
         if session.get('role') == 'readonly':
             error = "Read-only user cannot execute non-SELECT statements"
@@ -661,11 +682,14 @@ def render_change(server, database, table):
             error = "Server is read-only; only SELECT statements are allowed"
         if error:
             content = mdb.get_table_metadata(g.db, server, database, table)
-            return render_template("show_table_info.html", content=content, error=error, message="")
+            return render_template("show_table_info.html", content=content, error=error,
+                                   message="", submitted_sql=submitted_sql)
+    is_query_result = False
     if select:
         try:
-            content = mdb.execute_adhoc_query(g.db, server, session['sql'])
+            content = mdb.execute_adhoc_query(g.db, server, submitted_sql)
             content['order'] = 'true'
+            is_query_result = True
         except ValueError as e:
             # A typo in the user's SELECT is not a server fault: show the
             # database's message in the editor instead of the 500 page. Only
@@ -673,9 +697,9 @@ def render_change(server, database, table):
             # and those describe the statement, not the connection DSN.
             content = mdb.get_table_metadata(g.db, server, database, table)
             return render_template("show_table_info.html", content=content,
-                                   error=str(e), message="")
+                                   error=str(e), message="", submitted_sql=submitted_sql)
     else:
-        ret = mdb.execute_change(g.db, server, session['sql'])
+        ret = mdb.execute_change(g.db, server, submitted_sql)
         content = mdb.get_table_metadata(g.db, server, database, table)
 
     # execute_change returns an empty string on success and the client's error
@@ -686,11 +710,13 @@ def render_change(server, database, table):
         error = ret
     else:
         message = "Success"
-    normalized_sql = session['sql'].replace("\r\n", "\n").strip()
-    if normalized_sql not in session['history'] and not error:
-        session['history'].append(normalized_sql)
+    normalized_sql = submitted_sql.replace("\r\n", "\n").strip()
+    if normalized_sql and normalized_sql not in g.nav_history and not error:
+        g.nav_history.append(normalized_sql)
+        g.nav_history = g.nav_history[-10:]
+        user_label = session.get('sso_user') or session.get('role', 'admin')
         try:
-            mdb.append_query_history(server, normalized_sql, session.get('role', 'admin'))
+            mdb.append_query_history(server, normalized_sql, user_label)
         except (OSError, ValueError) as e:
             # The change itself succeeded; don't fail the page over history,
             # but say so — otherwise recording stops with no visible sign.
@@ -699,7 +725,8 @@ def render_change(server, database, table):
                                "is unreadable. Clear the history to start a new one.")
 
     return render_template("show_table_info.html", content=content, error=error,
-                           message=message, history_warning=history_warning)
+                           message=message, history_warning=history_warning,
+                           submitted_sql=submitted_sql, is_query_result=is_query_result)
 
 @app.route('/<server>/adhoc/')
 @login_required
@@ -728,6 +755,10 @@ def render_settings(action):
     """
     if action not in ('edit', 'save'):
         abort(404)
+    if action == 'save' and request.method != 'POST':
+        abort(405)
+    if action == 'edit' and request.method != 'GET':
+        abort(405)
     config_file_content = ""
     message = ""
     save_error = ""
@@ -780,6 +811,9 @@ def settings_ui_save():
         # Get form data and build YAML
         form_data = request.form.to_dict()
 
+        existing_cfg = mdb.get_config(config, apply_env=False)
+        existing_skip_vars = (existing_cfg.get('global') or {}).get('config_diff_skip_variable')
+
         # The Okta client_secret is never sent to the browser (settings_load_ui
         # blanks it), so an unchanged save submits it empty. When Okta is being
         # configured but the secret field is blank, preserve the stored secret
@@ -790,11 +824,11 @@ def settings_ui_save():
             form_data.get('auth_okta_issuer', '').strip() or
             form_data.get('auth_okta_client_id', '').strip())
         if okta_configured and not form_data.get('auth_okta_client_secret', '').strip():
-            existing = (mdb.get_config(config, apply_env=False).get('auth', {}) or {}).get('okta') or {}
+            existing = (existing_cfg.get('auth', {}) or {}).get('okta') or {}
             if isinstance(existing, dict) and existing.get('client_secret'):
                 form_data['auth_okta_client_secret'] = existing['client_secret']
 
-        yaml_config = mdb.form_data_to_yaml(form_data)
+        yaml_config = mdb.form_data_to_yaml(form_data, existing_skip_vars=existing_skip_vars)
 
         # _backup_and_write_config validates before touching the file; its
         # ConfigValidationError describes the config, safe to show the user.
@@ -898,6 +932,18 @@ def settings_import():
         return jsonify({'success': False, 'error': _redacted_error()})
 
 
+@app.route('/settings/test_connection/', methods=['POST'])
+@login_required
+@admin_required
+def settings_test_connection():
+    """Test a ProxySQL DSN submitted from the Settings UI before saving."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'success': False, 'error': 'Invalid request'}), 400
+    result = mdb.test_server_connection(data)
+    return jsonify(result)
+
+
 @app.route('/<server>/config_diff/')
 @login_required
 def render_config_diff(server):
@@ -912,7 +958,7 @@ def render_config_diff(server):
     """
     _require_known_server(server)
     _prime_session(server)
-    return render_template('config_diff.html', server=server)
+    return render_template('config_diff.html', server=server, protocols=g.get('nav_protocols'))
 
 
 @app.route('/<server>/config_diff/get', methods=['POST'])
@@ -1202,11 +1248,16 @@ def api_table_data():
         server = request.args.get('server', session.get('server', ''))
         database = request.args.get('database', 'main')
         table = request.args.get('table', '')
-        draw = int(request.args.get('draw', 1))
-        start = int(request.args.get('start', 0))
-        length = int(request.args.get('length', 100))
+        try:
+            draw = int(request.args.get('draw', 1))
+            start = int(request.args.get('start', 0))
+            length = int(request.args.get('length', 100))
+            order_col = int(request.args.get('order[0][column]', 0))
+        except (ValueError, TypeError):
+            return jsonify({'draw': 1, 'recordsTotal': 0,
+                            'recordsFiltered': 0, 'data': [],
+                            'error': 'Invalid numeric pagination parameter'}), 400
         search_value = request.args.get('search[value]', '')
-        order_col = int(request.args.get('order[0][column]', 0))
         order_dir = request.args.get('order[0][dir]', 'asc')
 
         if not server or not table or server not in mdb.get_servers():
@@ -1260,7 +1311,7 @@ def api_execute_proxysql_command():
             return rejection
 
         if mdb.get_read_only(server) or session.get('role') == 'readonly':
-            return jsonify({'success': False, 'error': 'Server is in read-only mode'})
+            return jsonify({'success': False, 'error': 'Server is in read-only mode'}), 403
 
         # Execute the SQL commands
         error = mdb.execute_change(g.db, server, sql)
@@ -1319,7 +1370,7 @@ def api_clear_query_history():
     if mdb.get_read_only(server) or session.get('role') == 'readonly':
         abort(403)
     mdb.clear_query_history(server)
-    session['history'] = []
+    session.pop('history', None)
     return jsonify({'success': True})
 
 

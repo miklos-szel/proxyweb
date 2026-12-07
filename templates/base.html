@@ -68,6 +68,7 @@
                 if (typeof serverSideMode !== 'undefined' && serverSideMode) {
                     dtConfig.serverSide = true;
                     dtConfig.processing = true;
+                    dtConfig.searchDelay = 350;
                     dtConfig.ajax = {
                         url: '/api/table_data',
                         data: function(d) {
@@ -98,13 +99,25 @@
                     dtConfig.lengthMenu = [[25, 50, 100, 500], [25, 50, 100, 500]];
 
                     // digest_text column: replicate Jinja truncation logic in JS
+                    var colDefs = [{
+                        targets: '_all',
+                        render: function(data, type) {
+                            if (type === 'display' && (data === null || data === undefined)) {
+                                return '<span class="null-value" data-null="true">NULL</span>';
+                            }
+                            return data;
+                        }
+                    }];
                     if (typeof tableColumnNames !== 'undefined') {
                         var digestIdx = tableColumnNames.indexOf('digest_text');
                         if (digestIdx !== -1) {
-                            dtConfig.columnDefs = [{
+                            colDefs.push({
                                 targets: digestIdx,
                                 render: function(data, type, row, meta) {
-                                    if (type !== 'display' || !data) return data;
+                                    if (type !== 'display') return data;
+                                    if (data === null || data === undefined) {
+                                        return '<span class="null-value" data-null="true">NULL</span>';
+                                    }
                                     var val = String(data).trim();
                                     if (val.length > 100) {
                                         var short = $('<span>').text(val.substring(0, 100)).html();
@@ -122,9 +135,10 @@
                                     td.style.minWidth = '400px';
                                     td.style.maxWidth = '700px';
                                 }
-                            }];
+                            });
                         }
                     }
+                    dtConfig.columnDefs = colDefs;
 
                     dtConfig.drawCallback = function() {
                         enableInlineEditing();
@@ -170,6 +184,7 @@
         // last in *any* tab, so the backend only falls back to it.
         const PAGE_SERVER = {{ session.get('server', '') | tojson }};
         const PAGE_DATABASE = {{ session.get('database', '') | tojson }};
+        const PAGE_TABLE = {{ session.get('table', '') | tojson }};
 
     </script>
 
@@ -177,12 +192,35 @@
         // Schema information for the current table
         let tableSchema = null;
 
+        // Parse a JSON response or throw an informative error on non-2xx / non-JSON responses.
+        async function parseJsonResponse(response) {
+            const contentType = response.headers.get('content-type') || '';
+            const isJson = contentType.includes('application/json');
+            if (!response.ok) {
+                let detail = 'HTTP ' + response.status;
+                if (isJson) {
+                    try {
+                        const body = await response.json();
+                        if (body && body.error) detail = body.error;
+                    } catch (e) { /* keep HTTP status */ }
+                }
+                throw new Error(detail);
+            }
+            if (!isJson) {
+                throw new Error('Server did not return JSON response');
+            }
+            return response.json();
+        }
+
         // Whether rows on this page can be edited, added and deleted.
         function isTableEditable() {
             const database = PAGE_DATABASE;
-            const tableName = '{{ session.get('table', '') }}';
+            const tableName = PAGE_TABLE;
             const isReadOnly = {{ session.get('read_only', false) | tojson }};
 
+            if (typeof isQueryResult !== 'undefined' && isQueryResult) {
+                return false;
+            }
 
             // Rows can only be edited or added if:
             // 1. Database is 'main'
@@ -202,7 +240,7 @@
 
         // Load table schema on page load
         async function loadTableSchema() {
-            const tableName = '{{ session.get('table', '') }}';
+            const tableName = PAGE_TABLE;
             try {
                 const params = new URLSearchParams({
                     table: tableName,
@@ -210,7 +248,7 @@
                     database: PAGE_DATABASE,
                 });
                 const response = await fetch(`/api/get_schema?${params}`);
-                const data = await response.json();
+                const data = await parseJsonResponse(response);
                 if (data.success) {
                     tableSchema = data.schema;
                 } else {
@@ -221,6 +259,74 @@
             }
         }
 
+        // Read a table cell's logical value: returns null for NULL cells,
+        // otherwise the trimmed text content.
+        function extractCellValue(cell) {
+            if (!cell) return '';
+            const nullSpan = cell.querySelector('.null-value[data-null="true"]');
+            if (nullSpan) return null;
+            return cell.textContent.trim();
+        }
+
+        // Render a value back into a table cell (restoring the NULL pill when null).
+        function renderCellValue(cell, value) {
+            if (value === null || value === undefined) {
+                cell.innerHTML = '<span class="null-value" data-null="true">NULL</span>';
+            } else {
+                cell.textContent = value;
+            }
+        }
+
+        // Parse simple SQL CHECK constraints (IN (...) or equality OR chains)
+        // into dropdown option values for schema-aware inline editing.
+        function getCheckConstraintOptions(columnName) {
+            const colSchema = tableSchema && tableSchema.columns && tableSchema.columns[columnName];
+            if (!colSchema || !colSchema.check_constraint) return null;
+            const expr = colSchema.check_constraint;
+            const inMatch = expr.match(/\bIN\s*\(([^)]+)\)/i);
+            if (inMatch) {
+                const opts = inMatch[1].split(',')
+                    .map(s => s.trim().replace(/^['"]|['"]$/g, ''))
+                    .filter(s => s !== '');
+                if (opts.length >= 2 && opts.length <= 20) return opts;
+            }
+            const eqMatches = [...expr.matchAll(/=\s*(?:'([^']*)'|"([^"]*)"|(-?\d+))/g)]
+                .map(m => m[1] !== undefined ? m[1] : (m[2] !== undefined ? m[2] : m[3]));
+            if (eqMatches.length >= 2 && eqMatches.length <= 20 && /\bOR\b/i.test(expr)) {
+                return [...new Set(eqMatches)];
+            }
+            return null;
+        }
+
+        // Build the appropriate form control (select, textarea, or text input) for a cell.
+        function buildCellInputHtml(columnName, value, isNull, placeholder) {
+            const options = getCheckConstraintOptions(columnName);
+            const strVal = isNull ? '' : String(value ?? '');
+            if (options) {
+                const colSchema = tableSchema && tableSchema.columns && tableSchema.columns[columnName];
+                const nullable = !colSchema || colSchema.nullable !== false;
+                let optsHtml = nullable
+                    ? `<option value=""${isNull || strVal === '' ? ' selected' : ''}>(NULL)</option>`
+                    : '';
+                const hasCurrent = !isNull && options.includes(strVal);
+                if (!isNull && strVal !== '' && !hasCurrent) {
+                    optsHtml += `<option value="${escapeHtmlAttr(strVal)}" selected>${escapeHtmlAttr(strVal)}</option>`;
+                }
+                options.forEach(opt => {
+                    const sel = (!isNull && strVal === opt) ? ' selected' : '';
+                    optsHtml += `<option value="${escapeHtmlAttr(opt)}"${sel}>${escapeHtmlAttr(opt)}</option>`;
+                });
+                return `<select class="form-select form-select-sm" style="min-width: 130px;">${optsHtml}</select>`;
+            }
+            const isLongContent = !isNull && (strVal.length > 50 || strVal.includes('\n'));
+            if (isLongContent) {
+                const lines = strVal.split('\n').length;
+                const rows = Math.min(Math.max(lines, 3), 10);
+                return `<textarea class="form-control form-control-sm" rows="${rows}" style="min-width: 300px; min-height: 80px; width: 100%;" placeholder="${escapeHtmlAttr(placeholder || '')}">${escapeHtmlAttr(strVal)}</textarea>`;
+            }
+            return `<input type="text" class="form-control form-control-sm" value="${escapeHtmlAttr(strVal)}" placeholder="${escapeHtmlAttr(placeholder || '')}" style="min-width: 150px;">`;
+        }
+
         // Inline Editing Functions
         let currentlyEditing = false;
 
@@ -229,14 +335,15 @@
             // Skip template, hidden, collapsed, child rows
             if (row.classList.contains('new-row-template') ||
                 row.classList.contains('d-none') ||
-                row.classList.contains('dtr-inline.collapsed') ||
+                row.classList.contains('collapsed') ||
                 row.classList.contains('child')) {
                 return false;
             }
 
             // Skip DataTables empty/loading placeholder rows
             if (row.classList.contains('dataTables_empty') ||
-                row.classList.contains('dataTables_processing')) {
+                row.classList.contains('dataTables_processing') ||
+                row.querySelector('td.dataTables_empty')) {
                 return false;
             }
 
@@ -280,6 +387,10 @@
         }
 
         async function enableInlineEditing() {
+            // Ad-hoc SELECT query results belong to arbitrary queries, not the
+            // underlying table, so never attach table edit/delete/copy controls.
+            if (typeof isQueryResult !== 'undefined' && isQueryResult) return;
+
             const tableIsEditable = isTableEditable();
 
             // Tables that are neither editable nor copy-eligible (stats,
@@ -287,8 +398,8 @@
             // so there is nothing to set up (and no schema to fetch).
             if (!tableIsEditable && !copySqlEnabled()) return;
 
-            // Only the add-row form uses the schema (column defaults). It is
-            // fetched once per page, not on every DataTables redraw.
+            // Schema is used for add-row defaults and CHECK-constraint dropdowns.
+            // Fetched once per page, not on every DataTables redraw.
             if (tableIsEditable && !tableSchema) await loadTableSchema();
 
             const table = document.getElementById('proxywebtable');
@@ -307,6 +418,12 @@
                 actionsHeader.className = tableIsEditable ? 'actions-header' : 'actions-header compact';
                 actionsHeader.textContent = '';
                 thead.insertBefore(actionsHeader, thead.firstChild);
+            }
+
+            // Ensure DataTables empty placeholder row spans the actions header too
+            const emptyCell = table.querySelector('tbody td.dataTables_empty');
+            if (emptyCell && thead) {
+                emptyCell.colSpan = thead.querySelectorAll('th').length;
             }
 
             const rows = table.querySelectorAll('tbody tr');
@@ -337,7 +454,10 @@
                 return;
             }
 
-            rows.forEach((row, rowIndex) => {
+            const allHeaderCells = table.querySelectorAll('thead th');
+            const dataHeaderCells = Array.from(allHeaderCells).filter(th => !th.classList.contains('actions-header'));
+
+            rows.forEach((row) => {
                 // Skip if already processed
                 if (row.querySelector('.edit-controls')) {
                     return;
@@ -349,16 +469,13 @@
                 }
 
                 const cells = row.querySelectorAll('td');
-                const allHeaderCells = table.querySelectorAll('thead th');
-                // Filter out the actions-header column
-                const headerCells = Array.from(allHeaderCells).filter(th => !th.classList.contains('actions-header'));
                 const rowData = [];
                 const columnNames = [];
 
                 cells.forEach((cell, cellIndex) => {
-                    const columnName = headerCells[cellIndex]?.textContent.trim();
+                    const columnName = dataHeaderCells[cellIndex]?.textContent.trim();
                     columnNames.push(columnName);
-                    rowData.push(cell.textContent.trim());
+                    rowData.push(extractCellValue(cell));
                 });
 
                 const controlsCell = document.createElement('td');
@@ -522,20 +639,17 @@
             document.addEventListener('keydown', keydownHandler);
         }
 
-        // Re-create the edit controls when DataTables redraws.
+        // Re-create the edit controls when DataTables redraws (pagination,
+        // search, or sort can expose rows that do not yet have .edit-controls;
+        // enableInlineEditing skips already-processed rows idempotently).
         document.addEventListener('DOMContentLoaded', function() {
             const table = document.getElementById('proxywebtable');
             if (table && $.fn.DataTable) {
-                // Use DataTables API to detect when table is redrawn
                 $(table).on('draw.dt', function() {
-                    // Re-create edit buttons after a DataTables redraw
-                    setTimeout(() => {
-                        // Only re-enable inline editing if we haven't processed this table yet
-                        const existingControls = table.querySelectorAll('.edit-controls').length;
-                        if (existingControls === 0) {
-                            enableInlineEditing();
-                        }
-                    }, 100);
+                    if (typeof serverSideMode !== 'undefined' && serverSideMode) {
+                        return; // server-side drawCallback already handles it
+                    }
+                    enableInlineEditing().then(() => initializeTooltips());
                 });
             }
         });
@@ -569,46 +683,34 @@
                     return;
                 }
 
-                const value = cell.textContent.trim();
+                const value = extractCellValue(cell);
+                const isNull = value === null;
                 originalValues.push(value);
 
-                // Use textarea for longer content, input for shorter content
-                const isLongContent = value.length > 50 || value.includes('\n');
-                const fieldType = isLongContent ? 'textarea' : 'input';
-                const inputType = isLongContent ? '' : 'text';
-
-                if (isLongContent) {
-                    // Auto-resize textarea based on content
-                    const lines = value.split('\n').length;
-                    const rows = Math.min(Math.max(lines, 3), 10); // Min 3 rows, max 10 rows
-
-                    cell.innerHTML = `<textarea class="form-control form-control-sm" rows="${rows}" style="min-width: 300px; min-height: 80px; width: 100%;">${escapeHtmlAttr(value)}</textarea>`;
-
-                    // Auto-resize after a short delay to ensure DOM is ready
+                cell.innerHTML = buildCellInputHtml(columnName, value, isNull, isNull ? 'NULL' : '');
+                const textarea = cell.querySelector('textarea');
+                if (textarea) {
                     setTimeout(() => {
-                        const textarea = cell.querySelector('textarea');
-                        if (textarea) {
-                            textarea.style.height = 'auto';
-                            textarea.style.height = Math.min(textarea.scrollHeight, 300) + 'px';
-                        }
+                        textarea.style.height = 'auto';
+                        textarea.style.height = Math.min(textarea.scrollHeight, 300) + 'px';
                     }, 10);
-                } else {
-                    cell.innerHTML = `<input type="${inputType}" class="form-control form-control-sm" value="${escapeHtmlAttr(value)}" style="min-width: 150px;">`;
                 }
                 cellIndex++;
             });
 
-            // Store original values on the row element for use in saveRow
+            // Store original values on the row element for use in saveRow / cancelEdit
             row.dataset.originalValues = JSON.stringify(originalValues);
 
-            // Replace edit button with save/cancel buttons
+            // Replace edit controls with save/cancel icon buttons (matching addNewRow)
             const controlsCell = row.querySelector('.edit-controls');
             controlsCell.innerHTML = `
-                <div class="btn-group">
-                    <button type="button" class="btn btn-sm btn-success" onclick="saveRow(this)">
+                <div class="action-buttons">
+                    <button type="button" class="btn btn-icon btn-icon-success save-row-btn" onclick="saveRow(this)"
+                            data-bs-toggle="tooltip" data-bs-placement="top" title="Save changes (Enter)" aria-label="Save changes">
                         <i class="fas fa-check"></i>
                     </button>
-                    <button type="button" class="btn btn-sm btn-secondary" onclick="cancelEdit(this)">
+                    <button type="button" class="btn btn-icon btn-icon-secondary cancel-row-btn" onclick="cancelEdit(this)"
+                            data-bs-toggle="tooltip" data-bs-placement="top" title="Cancel (Esc)" aria-label="Cancel edit">
                         <i class="fas fa-times"></i>
                     </button>
                 </div>
@@ -618,7 +720,7 @@
             document.querySelectorAll('.edit-btn').forEach(btn => btn.disabled = true);
 
             // Add keyboard event listener for Enter/Esc
-            attachRowKeydown(row, '.btn-success', '.btn-secondary');
+            attachRowKeydown(row, '.save-row-btn', '.cancel-row-btn');
         }
 
         function cancelEdit(button) {
@@ -645,7 +747,7 @@
             const cells = row.querySelectorAll('td:not(.edit-controls)');
             const allHeaderCells = row.closest('table').querySelectorAll('thead th');
             const headerCells = Array.from(allHeaderCells).filter(th => !th.classList.contains('actions-header'));
-            const tableName = '{{ session.get('table', '') }}';
+            const tableName = PAGE_TABLE;
             const database = PAGE_DATABASE;
             const server = PAGE_SERVER;
 
@@ -658,7 +760,7 @@
 
             let valueIndex = 0;
             // Iterate through header cells to properly align with cells
-            headerCells.forEach((th, index) => {
+            headerCells.forEach((th) => {
                 const cell = cells[cellIndex];
                 if (!cell) {
                     return;
@@ -675,16 +777,16 @@
 
                 if (columnName !== 'variable_name') {
                     const input = cell.querySelector('select, input, textarea');
-                    const value = input ? input.value : cell.textContent.trim();
-                    const originalValue = originalValues[valueIndex] || '';
+                    const rawVal = input ? input.value : extractCellValue(cell);
+                    const originalValue = valueIndex < originalValues.length ? originalValues[valueIndex] : '';
+                    const newValue = (rawVal === '' && originalValue === null) ? null
+                                   : (rawVal === '' ? null : rawVal);
 
                     // Only send the value if it has actually changed
-                    if (value !== originalValue) {
-                        // Convert empty string to null for database
-                        const processedValue = value === '' ? null : value;
-                        updatedData[columnName] = processedValue;
+                    if (newValue !== originalValue) {
+                        updatedData[columnName] = newValue;
                     }
-                    cell.textContent = value;
+                    renderCellValue(cell, newValue);
                     valueIndex++;
                     cellIndex++;
                 } else {
@@ -695,9 +797,15 @@
                 }
             });
 
-            // Check if there are any changes to save
-            if (Object.keys(updatedData).length === 0) {
+            // Check if there are any changes to save (ignore variable_name-only passthrough)
+            const changedKeys = Object.keys(updatedData).filter(k => k !== 'variable_name');
+            if (changedKeys.length === 0) {
                 showNotification('No changes made to the row', 'info');
+                if (row.keydownHandler) {
+                    document.removeEventListener('keydown', row.keydownHandler);
+                    row.keydownHandler = null;
+                }
+                row.classList.remove('editing');
                 restoreEditControls(row);
                 currentlyEditing = false;
                 return;
@@ -712,7 +820,7 @@
             // Guard against double-submit while the request is in flight
             row.dataset.saving = 'true';
             setButtonLoading(button, true);
-            const cancelBtn = row.querySelector('.btn-secondary');
+            const cancelBtn = row.querySelector('.cancel-row-btn');
             if (cancelBtn) cancelBtn.disabled = true;
 
             // Send update to server
@@ -731,7 +839,7 @@
                     data: updatedData
                 })
             })
-            .then(response => response.json())
+            .then(parseJsonResponse)
             .then(data => {
                 if (data.success) {
                     showNotification('Row updated successfully!', 'success');
@@ -744,7 +852,7 @@
                 }
             })
             .catch(error => {
-                showNotification('Error: ' + error, 'error');
+                showNotification('Error updating row: ' + error.message, 'error');
                 revertRowCells(row);
             })
             .finally(() => {
@@ -779,7 +887,7 @@
                     return;
                 }
                 if (valueIndex < originalValues.length) {
-                    cell.textContent = originalValues[valueIndex];
+                    renderCellValue(cell, originalValues[valueIndex]);
                 }
                 valueIndex++;
                 cellIndex++;
@@ -788,18 +896,16 @@
 
         function restoreEditControls(row) {
             const controlsCell = row.querySelector('.edit-controls');
-            // Re-read values from the live cells so the rebuilt Copy button
-            // reflects edits just saved (saveRow writes back via textContent)
-            // or the originals restored by cancelEdit.
+            // Re-read values from the live cells so both row.dataset.rowData
+            // (used as PK on subsequent edits/deletes) and the rebuilt Copy
+            // button reflect edits just saved or originals restored by cancelEdit.
             const columnNames = JSON.parse(row.dataset.columnNames || '[]');
             const table = row.closest('table');
             const headerCells = Array.from(table.querySelectorAll('thead th'))
                 .filter(th => !th.classList.contains('actions-header'));
             const dataCells = row.querySelectorAll('td:not(.edit-controls)');
-            const rowData = headerCells.map((_th, i) => {
-                const cell = dataCells[i];
-                return cell ? cell.textContent.trim() : '';
-            });
+            const rowData = headerCells.map((_th, i) => extractCellValue(dataCells[i]));
+            row.dataset.rowData = JSON.stringify(rowData);
             controlsCell.innerHTML = buildControlsHtml(columnNames, rowData, isTableEditable());
             document.querySelectorAll('.edit-btn').forEach(btn => btn.disabled = false);
 
@@ -809,8 +915,7 @@
 
         function deleteRow(button) {
             const row = button.closest('tr');
-            const table = row.closest('table');
-            const tableName = '{{ session.get('table', '') }}';
+            const tableName = PAGE_TABLE;
             const database = PAGE_DATABASE;
             const server = PAGE_SERVER;
             const storedColNames = JSON.parse(row.dataset.columnNames || '[]');
@@ -834,17 +939,31 @@
                         pkValues: pkValues
                     })
                 })
-                .then(response => response.json())
+                .then(parseJsonResponse)
                 .then(data => {
                     if (data.success) {
                         showNotification('Row deleted successfully!', 'success');
-                        row.remove();
+                        if ($.fn.DataTable && $.fn.DataTable.isDataTable('#proxywebtable')) {
+                            const dt = $('#proxywebtable').DataTable();
+                            if (typeof serverSideMode !== 'undefined' && serverSideMode) {
+                                dt.ajax.reload(null, false);
+                            } else {
+                                dt.row(row).remove().draw(false);
+                            }
+                        } else {
+                            row.remove();
+                        }
+                        const countEl = document.getElementById('table-row-count');
+                        if (countEl) {
+                            const n = parseInt(countEl.textContent, 10);
+                            if (!isNaN(n) && n > 0) countEl.textContent = String(n - 1);
+                        }
                     } else {
                         showNotification('Error deleting row: ' + data.error, 'error');
                     }
                 })
                 .catch(error => {
-                    showNotification('Error: ' + error, 'error');
+                    showNotification('Error deleting row: ' + error.message, 'error');
                 })
                 .finally(() => {
                     setButtonLoading(button, false);
@@ -859,32 +978,16 @@
             const allHeaderCells = table.querySelectorAll('thead th');
             const headerCells = Array.from(allHeaderCells).filter(th => !th.classList.contains('actions-header'));
 
-            headerCells.forEach((th, index) => {
+            headerCells.forEach((th) => {
                 const td = document.createElement('td');
                 const columnName = th.textContent.trim();
 
-                if (index === 0) {
-                    td.innerHTML = '<span class="text-muted"><em>New Row</em></span>';
-                } else {
-                    // Regular text input with default value if available
-                    let defaultValue = '';
-                    if (tableSchema && tableSchema.columns[columnName] && 'default' in tableSchema.columns[columnName]) {
-                        defaultValue = tableSchema.columns[columnName].default;
-                        // Handle null defaults - don't use 'null' as a string
-                        if (defaultValue === null || defaultValue === undefined) {
-                            defaultValue = '';
-                        }
-                    }
-                    // Use textarea for longer default values
-                    const isLongContent = (defaultValue && (defaultValue.length > 50 || defaultValue.includes('\n')));
-                    if (isLongContent) {
-                        const lines = defaultValue.split('\n').length;
-                        const rows = Math.min(Math.max(lines, 3), 10);
-                        td.innerHTML = `<textarea class="form-control form-control-sm" rows="${rows}" style="min-width: 300px; min-height: 80px; width: 100%;" placeholder="Enter value">${escapeHtmlAttr(defaultValue)}</textarea>`;
-                    } else {
-                        td.innerHTML = `<input type="text" class="form-control form-control-sm" value="${escapeHtmlAttr(defaultValue)}" placeholder="Enter value" style="min-width: 150px;">`;
-                    }
+                let defaultValue = null;
+                if (tableSchema && tableSchema.columns[columnName] && 'default' in tableSchema.columns[columnName]) {
+                    defaultValue = tableSchema.columns[columnName].default;
                 }
+                const isNullDefault = defaultValue === null || defaultValue === undefined;
+                td.innerHTML = buildCellInputHtml(columnName, defaultValue, isNullDefault, isNullDefault ? 'Enter value' : '');
                 newRowTemplate.appendChild(td);
             });
             tbody.insertBefore(newRowTemplate, tbody.firstChild);
@@ -914,10 +1017,6 @@
             const newRow = newRowTemplate.cloneNode(true);
             newRow.classList.remove('d-none', 'new-row-template');
             newRow.id = 'new-row-' + Date.now();
-
-            // Remove the "New Row" label from first cell and make it editable
-            const firstCell = newRow.querySelector('td');
-            firstCell.innerHTML = '<input type="text" class="form-control form-control-sm" placeholder="Enter value" required>';
 
             // Add edit controls
             const controlsCell = document.createElement('td');
@@ -955,7 +1054,7 @@
             const cells = row.querySelectorAll('td:not(.edit-controls)');
             const allHeaderCells = row.closest('table').querySelectorAll('thead th');
             const headerCells = Array.from(allHeaderCells).filter(th => !th.classList.contains('actions-header'));
-            const tableName = '{{ session.get('table', '') }}';
+            const tableName = PAGE_TABLE;
             const database = PAGE_DATABASE;
             const server = PAGE_SERVER;
 
@@ -987,33 +1086,32 @@
                 const input = cell.querySelector('select, input, textarea');
                 const value = input ? input.value : cell.textContent.trim();
 
-                // Check if field is required
+                // Check if field is required (NOT NULL with no DEFAULT and not an integer autoinc PK)
                 if (!value && columnName !== 'variable_name') {
-                    // Check if column has a default value (check for undefined, not just truthiness)
                     const columnSchema = tableSchema && tableSchema.columns[columnName];
 
-                    // If no schema available, allow empty (safer - let database enforce)
                     if (!tableSchema || !columnSchema) {
                         rowData[columnName] = null;
                         cellIndex++;
                         continue;
                     }
 
-                    const hasDefault = 'default' in columnSchema && columnSchema.default !== undefined;
+                    const hasDefault = columnSchema.default !== null && columnSchema.default !== undefined;
+                    const isNullable = columnSchema.nullable !== false;
+                    const isLikelyAutoInc = (columnName === 'id' || columnName === 'rule_id')
+                        && /^INT/i.test(columnSchema.type || '');
 
-                    // If no default, field is required
-                    if (!hasDefault) {
+                    if (!isNullable && !hasDefault && !isLikelyAutoInc) {
                         showNotification(`Field '${columnName}' is required`, 'error');
                         focusInput = input;
                         hasValidationError = true;
                         break;
                     }
-                    // If empty and has default, skip this field (don't add to rowData)
+                    // Empty with default/nullable/autoinc: omit so ProxySQL applies DEFAULT/NULL
                     cellIndex++;
                     continue;
                 }
 
-                // Add value to rowData (even if empty, for columns without defaults)
                 const processedValue = value === '' ? null : value;
                 rowData[columnName] = processedValue;
                 cellIndex++;
@@ -1045,7 +1143,7 @@
                     data: rowData
                 })
             })
-            .then(response => response.json())
+            .then(parseJsonResponse)
             .then(data => {
                 if (data.success) {
                     showNotification('Row added successfully!', 'success');
@@ -1059,7 +1157,7 @@
                 }
             })
             .catch(error => {
-                showNotification('Error: ' + error, 'error');
+                showNotification('Error adding row: ' + error.message, 'error');
                 delete row.dataset.saving;
                 setButtonLoading(button, false);
                 if (cancelBtn) cancelBtn.disabled = false;
@@ -1238,28 +1336,31 @@
                 }
             });
 
-            // Track the hovered row and show the visual focus indicator
-            // (.keyboard-focused style lives in custom.css)
-            document.addEventListener('mouseover', function(e) {
-                const row = e.target.closest('tbody tr');
-                if (row && isValidDataRow(row)) {
-                    document.querySelectorAll('tbody tr.keyboard-focused').forEach(r => {
-                        r.classList.remove('keyboard-focused');
-                    });
-                    row.classList.add('keyboard-focused');
-                    focusedRow = row;
-                }
-            });
+            // Track the hovered row and show the visual focus indicator.
+            // Short-circuit when pointer stays within the same <tr> so moving
+            // across cells does not re-scan the row or query the whole DOM.
+            const tableEl = document.getElementById('proxywebtable');
+            if (tableEl) {
+                tableEl.addEventListener('mouseover', function(e) {
+                    const row = e.target.closest('tbody tr');
+                    if (!row || row === focusedRow) return;
+                    if (isValidDataRow(row)) {
+                        if (focusedRow) focusedRow.classList.remove('keyboard-focused');
+                        row.classList.add('keyboard-focused');
+                        focusedRow = row;
+                    }
+                });
 
-            document.addEventListener('mouseout', function(e) {
-                const row = e.target.closest('tbody tr');
-                if (row) {
-                    row.classList.remove('keyboard-focused');
-                }
-            });
+                tableEl.addEventListener('mouseleave', function() {
+                    if (focusedRow) {
+                        focusedRow.classList.remove('keyboard-focused');
+                        focusedRow = null;
+                    }
+                });
+            }
         }
 
-        function executeProxySQLCommand(title, sql) {
+        function executeProxySQLCommand(title, sql, onSuccess) {
             // Format SQL for display - one statement per line
             const formattedSql = sql.split(';')
                 .filter(s => s.trim())
@@ -1272,7 +1373,6 @@
 
             // Show the confirmation modal and execute on confirm
             bindModalConfirm(document.getElementById('proxysqlCommandModal'), 'confirmProxySQLCommand', function() {
-                // Execute the SQL command via AJAX (no loading notification)
                 fetch('/api/execute_proxysql_command', {
                     method: 'POST',
                     headers: {
@@ -1284,21 +1384,13 @@
                     body: 'sql=' + encodeURIComponent(sql)
                         + '&server=' + encodeURIComponent(PAGE_SERVER)
                 })
-                .then(response => {
-                    // Check if response is ok
-                    if (!response.ok) {
-                        throw new Error('HTTP error! status: ' + response.status);
-                    }
-                    // Check content type
-                    const contentType = response.headers.get('content-type');
-                    if (!contentType || !contentType.includes('application/json')) {
-                        throw new Error('Server did not return JSON response');
-                    }
-                    return response.json();
-                })
+                .then(parseJsonResponse)
                 .then(data => {
                     if (data.success) {
                         showNotification(title + ' executed successfully!', 'success');
+                        if (typeof onSuccess === 'function') {
+                            onSuccess();
+                        }
                     } else {
                         console.error('ProxySQL command failed:', data.error);
                         showNotification(title + ' failed: ' + (data.error || 'unknown error'), 'error');
@@ -1360,6 +1452,9 @@
                     <pre id="modalSqlCommands" class="modal-sql-pre"></pre>
                 </div>
                 <div class="modal-footer bg-light">
+                    <button type="button" class="btn btn-outline-secondary me-auto" onclick="copyWithFeedback(this, document.getElementById('modalSqlCommands').textContent)">
+                        <i class="fas fa-copy me-1"></i> Copy SQL
+                    </button>
                     <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">
                         <i class="fas fa-times me-1"></i> Cancel
                     </button>

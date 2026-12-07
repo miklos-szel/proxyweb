@@ -35,5 +35,5 @@ if [ -n "${WEBSERVER_THREADS}" ]; then
     GUNICORN_THREADS=${WEBSERVER_THREADS}
 fi
 
-gunicorn --chdir /app wsgi:app -w ${GUNICORN_WORKERS} --threads ${GUNICORN_THREADS} -b 0.0.0.0:${GUNICORN_PORT}
+exec gunicorn --chdir /app wsgi:app -w ${GUNICORN_WORKERS} --threads ${GUNICORN_THREADS} -b 0.0.0.0:${GUNICORN_PORT}
 

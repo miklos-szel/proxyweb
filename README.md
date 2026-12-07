@@ -84,10 +84,10 @@ make proxyweb-build TAG=1.2.3              # custom tag
 ```bash
 git clone https://github.com/miklos-szel/proxyweb
 cd proxyweb
-make install
+sudo make install
 ```
 
-Visit `http://<host>:5000/settings/edit/` to configure the server connection.
+Visit `http://<host>:5000/settings/edit/` to configure the server connection. Optional environment overrides (such as `WEBSERVER_PORT` or `PROXYWEB_*` variables) can be placed in `/usr/local/proxyweb/.env` and applied with `sudo systemctl restart proxyweb`. To remove the service and installation directory, run `sudo make uninstall`.
 
 ### Remote ProxySQL access
 

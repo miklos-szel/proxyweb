@@ -60,18 +60,17 @@ class TestDigestTextDisplay(unittest.TestCase):
         ),
     ]
 
-    def setUp(self):
-        self.s = ProxyWebSession()
-        self.s.login()
-        # Run the long queries through ProxySQL so they appear in stats
+    @classmethod
+    def setUpClass(cls):
+        # Seed the long queries once for all tests in this class
         conn = pymysql.connect(
-            host=self.HOST, port=self.PORT,
-            user=self.USER, password=self.PASS,
-            database=self.DB, autocommit=True,
+            host=cls.HOST, port=cls.PORT,
+            user=cls.USER, password=cls.PASS,
+            database=cls.DB, autocommit=True,
         )
         try:
             with conn.cursor() as cur:
-                for query in self.LONG_QUERIES:
+                for query in cls.LONG_QUERIES:
                     try:
                         cur.execute(query)
                         cur.fetchall()
@@ -79,6 +78,10 @@ class TestDigestTextDisplay(unittest.TestCase):
                         pass  # query may return no rows — that's fine
         finally:
             conn.close()
+
+    def setUp(self):
+        self.s = ProxyWebSession()
+        self.s.login()
 
     def _page(self):
         return self.s.get(f"/{self.SERVER}/{self.DATABASE}/{self.TABLE}/")
@@ -114,20 +117,27 @@ class TestDigestTextDisplay(unittest.TestCase):
         """JS createdCell must set white-space:normal on digest_text cells."""
         resp = self._page()
         html = resp.text
-        self.assertIn('white-space', html,
-                      "white-space style missing from JS createdCell function")
+        self.assertIn("td.style.whiteSpace = 'normal'", html,
+                      "whiteSpace='normal' missing from JS createdCell function")
         self.assertNotIn('white-space:pre-wrap', html,
                          "digest_text td must not use white-space:pre-wrap")
 
     def test_api_returns_digest_text_data(self):
-        """The /api/table_data endpoint must return digest_text values for JS to render."""
+        """The /api/table_data endpoint must return digest_text values including seeded long queries."""
         self._page()  # populate session
         body = self.s.get_table_data(self.SERVER, self.DATABASE, self.TABLE,
-                                      length="25")
+                                      length="100")
         self.assertGreater(body.get("recordsTotal", 0), 0,
                            "stats_mysql_query_digest should have rows")
-        self.assertGreater(len(body.get("data", [])), 0,
-                           "API should return at least one row")
+        cols = body.get("column_names", [])
+        self.assertIn("digest_text", cols, "digest_text column missing from API response")
+        digest_idx = cols.index("digest_text")
+        long_digests = [
+            str(row[digest_idx]).strip() for row in body.get("data", [])
+            if row[digest_idx] and len(str(row[digest_idx]).strip()) > 100
+        ]
+        self.assertTrue(long_digests,
+                        "Expected at least one seeded digest_text > 100 chars in /api/table_data")
 
     def test_truncation_at_100_via_substring(self):
         """JS render function must truncate at 100 chars (substring(0, 100))."""
@@ -198,28 +208,29 @@ class TestZPagination(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
 
     def test_server_side_mode_active(self):
-        """Page must enable DataTables server-side processing."""
+        """Page must enable DataTables server-side processing (var serverSideMode = true)."""
         resp = self._page()
-        self.assertIn('serverSideMode', resp.text,
-                       "serverSideMode JS variable missing from page")
+        self.assertIn('var serverSideMode = true;', resp.text,
+                       "serverSideMode must be true after seeding > 1000 digests")
         self.assertIn('/api/table_data', resp.text,
                        "AJAX endpoint URL missing from page JS")
 
     def test_pagination_via_api(self):
-        """The /api/table_data endpoint must report > 100 total rows and paginate correctly.
-
-        With server-side DataTables the HTML tbody is empty (rows load via AJAX).
-        Verify the API returns the correct total count and a page of the requested size.
-        """
+        """The /api/table_data endpoint must report >= 1000 total rows and paginate across pages."""
         self._page()  # populate session
-        body = self.s.get_table_data(self.SERVER, self.DATABASE, self.TABLE,
-                                      length="100")
-        self.assertGreater(body.get("recordsTotal", 0), 100,
-                           f"Expected > 100 total records after seeding {self.QUERY_COUNT} "
-                           f"digests, got {body.get('recordsTotal', 0)}")
-        self.assertEqual(len(body.get("data", [])), 100,
+        page1 = self.s.get_table_data(self.SERVER, self.DATABASE, self.TABLE,
+                                      start="0", length="100")
+        self.assertGreaterEqual(page1.get("recordsTotal", 0), 1000,
+                                f"Expected >= 1000 total records after seeding {self.QUERY_COUNT} "
+                                f"digests, got {page1.get('recordsTotal', 0)}")
+        self.assertEqual(len(page1.get("data", [])), 100,
                          f"Expected exactly 100 rows in first page, "
-                         f"got {len(body.get('data', []))}")
+                         f"got {len(page1.get('data', []))}")
+        page2 = self.s.get_table_data(self.SERVER, self.DATABASE, self.TABLE,
+                                      start="100", length="100")
+        self.assertEqual(len(page2.get("data", [])), 100)
+        self.assertNotEqual(page1["data"], page2["data"],
+                            "Page 1 and page 2 returned identical rows")
 
 
 class TestSmallTableClientSideMode(unittest.TestCase):
@@ -506,13 +517,15 @@ class TestProxySQL3Autocommit(unittest.TestCase):
         self.assertIn("variable_name", resp.text.lower())
 
     def test_sql_query_succeeds_on_proxysql3(self):
-        """Running a SELECT via the SQL form must work on ProxySQL 3.x."""
+        """Running a SELECT via the SQL form must work on ProxySQL 3.x and return rows."""
         resp = self.s.post_form(
             f"/{SERVER}/{DATABASE}/global_variables/sql/",
             data={"sql": "SELECT * FROM global_variables LIMIT 5"},
         )
         self.assertEqual(resp.status_code, 200)
         self.assertNotIn("Query Error", resp.text)
+        self.assertIn("variable_name", resp.text)
+        self.assertIn("var isQueryResult = true;", resp.text)
 
 
 class TestStoredValueHtmlEscaping(unittest.TestCase):
@@ -650,6 +663,19 @@ class TestQuickQueryLoadSaveMenus(unittest.TestCase):
         html = self._page(SERVER, "mysql_servers")
         self.assertIn("textarea.value = formatSqlStatements(sql)", html)
         self.assertNotIn("sql.replace(/;/g, ';\\n')", html)
+
+    def test_misc_menu_uses_valid_save_to_memory_and_protocol_commands(self):
+        """Regression: navbar Misc menu previously sent invalid `LOAD ... TO MEMORY`
+        and hardcoded MYSQL commands even on PostgreSQL-only servers."""
+        mysql_html = self._page(SERVER, "mysql_servers")
+        self.assertIn("SAVE MYSQL USERS TO MEMORY", mysql_html)
+        self.assertNotIn("LOAD MYSQL USERS TO MEMORY", mysql_html)
+        self.assertNotIn("LOAD MYSQL SERVERS TO MEMORY", mysql_html)
+
+        pg_html = self._page(PG_SERVER, "pgsql_servers")
+        self.assertIn("SAVE PGSQL USERS TO MEMORY", pg_html)
+        self.assertIn("LOAD PGSQL SERVERS TO RUNTIME", pg_html)
+        self.assertNotIn("LOAD MYSQL USERS TO MEMORY", pg_html)
 
 
 if __name__ == "__main__":

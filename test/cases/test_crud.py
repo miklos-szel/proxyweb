@@ -21,14 +21,25 @@ class TestMySQLServers(unittest.TestCase):
     TEST_PORT = 3310
 
     def setUp(self):
-        """
-        Prepare an authenticated ProxyWebSession and load the target table page to prime CSRF state for tests.
-        
-        This creates a ProxyWebSession, logs in with default credentials, and fetches the configured server/database/table page so subsequent requests have a valid CSRF token and session.
-        """
         self.s = ProxyWebSession()
         self.s.login()
         self.s.get(f"/{self.SERVER}/{self.DATABASE}/{self.TABLE}/")
+        self._delete()
+
+    def tearDown(self):
+        self._delete()
+
+    def _fetch_row(self):
+        body = self.s.get_table_data(
+            self.SERVER, self.DATABASE, self.TABLE,
+            **{"search[value]": self.TEST_HOST, "length": "100"},
+        )
+        cols = body["column_names"]
+        idx = cols.index("hostname")
+        for row in body["data"]:
+            if row[idx] == self.TEST_HOST:
+                return dict(zip(cols, row))
+        return None
 
     def _pk(self):
         """
@@ -82,30 +93,34 @@ class TestMySQLServers(unittest.TestCase):
     def test_insert_mysql_server(self):
         result = self._insert()
         self.assertTrue(result.get("success"), result.get("error"))
-        self._delete()
+        row = self._fetch_row()
+        self.assertIsNotNone(row, "inserted mysql_servers row not found on read-back")
+        self.assertEqual(str(row["port"]), str(self.TEST_PORT))
 
     def test_update_mysql_server_weight(self):
-        self._insert()
-        try:
-            result = self.s.post_json("/api/update_row", {
-                "server":      self.SERVER,
-                "database":    self.DATABASE,
-                "table":       self.TABLE,
-                "pkValues":    self._pk(),
-                "columnNames": ["hostgroup_id", "hostname", "port", "weight",
-                                "status", "compression", "max_connections",
-                                "max_replication_lag", "use_ssl",
-                                "max_latency_ms", "comment"],
-                "data": {"weight": "10"},
-            }).json()
-            self.assertTrue(result.get("success"), result.get("error"))
-        finally:
-            self._delete()
+        self.assertTrue(self._insert().get("success"))
+        result = self.s.post_json("/api/update_row", {
+            "server":      self.SERVER,
+            "database":    self.DATABASE,
+            "table":       self.TABLE,
+            "pkValues":    self._pk(),
+            "columnNames": ["hostgroup_id", "hostname", "port", "weight",
+                            "status", "compression", "max_connections",
+                            "max_replication_lag", "use_ssl",
+                            "max_latency_ms", "comment"],
+            "data": {"weight": "10"},
+        }).json()
+        self.assertTrue(result.get("success"), result.get("error"))
+        row = self._fetch_row()
+        self.assertIsNotNone(row)
+        self.assertEqual(str(row["weight"]), "10")
 
     def test_delete_mysql_server(self):
-        self._insert()
+        self.assertTrue(self._insert().get("success"))
+        self.assertIsNotNone(self._fetch_row())
         result = self._delete()
         self.assertTrue(result.get("success"), result.get("error"))
+        self.assertIsNone(self._fetch_row(), "deleted mysql_servers row still present")
 
     def test_table_view_shows_mysql_server(self):
         """The backend mysql server registered by proxysql-init must appear."""
@@ -123,14 +138,25 @@ class TestQueryRules(unittest.TestCase):
     TEST_RULE_ID = 900
 
     def setUp(self):
-        """
-        Prepare an authenticated ProxyWebSession and load the target table page to prime CSRF state for tests.
-        
-        This creates a ProxyWebSession, logs in with default credentials, and fetches the configured server/database/table page so subsequent requests have a valid CSRF token and session.
-        """
         self.s = ProxyWebSession()
         self.s.login()
         self.s.get(f"/{self.SERVER}/{self.DATABASE}/{self.TABLE}/")
+        self._delete()
+
+    def tearDown(self):
+        self._delete()
+
+    def _fetch_row(self):
+        body = self.s.get_table_data(
+            self.SERVER, self.DATABASE, self.TABLE,
+            **{"search[value]": str(self.TEST_RULE_ID), "length": "100"},
+        )
+        cols = body["column_names"]
+        idx = cols.index("rule_id")
+        for row in body["data"]:
+            if str(row[idx]) == str(self.TEST_RULE_ID):
+                return dict(zip(cols, row))
+        return None
 
     def _pk(self):
         """
@@ -199,27 +225,32 @@ class TestQueryRules(unittest.TestCase):
     def test_insert_query_rule(self):
         result = self._insert()
         self.assertTrue(result.get("success"), result.get("error"))
-        self._delete()
+        row = self._fetch_row()
+        self.assertIsNotNone(row, "inserted query rule not found on read-back")
+        self.assertEqual(row["match_digest"], "^SELECT.*FOR UPDATE")
 
     def test_update_query_rule(self):
-        self._insert()
-        try:
-            result = self.s.post_json("/api/update_row", {
-                "server":      self.SERVER,
-                "database":    self.DATABASE,
-                "table":       self.TABLE,
-                "pkValues":    self._pk(),
-                "columnNames": self._col_names(),
-                "data":        {"match_digest": "^SELECT", "active": "0"},
-            }).json()
-            self.assertTrue(result.get("success"), result.get("error"))
-        finally:
-            self._delete()
+        self.assertTrue(self._insert().get("success"))
+        result = self.s.post_json("/api/update_row", {
+            "server":      self.SERVER,
+            "database":    self.DATABASE,
+            "table":       self.TABLE,
+            "pkValues":    self._pk(),
+            "columnNames": self._col_names(),
+            "data":        {"match_digest": "^SELECT", "active": "0"},
+        }).json()
+        self.assertTrue(result.get("success"), result.get("error"))
+        row = self._fetch_row()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["match_digest"], "^SELECT")
+        self.assertEqual(str(row["active"]), "0")
 
     def test_delete_query_rule(self):
-        self._insert()
+        self.assertTrue(self._insert().get("success"))
+        self.assertIsNotNone(self._fetch_row())
         result = self._delete()
         self.assertTrue(result.get("success"), result.get("error"))
+        self.assertIsNone(self._fetch_row(), "deleted query rule still present")
 
     def test_query_rules_table_view(self):
         resp = self.s.get(f"/{self.SERVER}/{self.DATABASE}/{self.TABLE}/")
@@ -230,19 +261,21 @@ class TestQueryRules(unittest.TestCase):
         """End-to-end: insert a rule, update its digest, then delete it."""
         insert_result = self._insert()
         self.assertTrue(insert_result.get("success"), insert_result.get("error"))
-        try:
-            upd = self.s.post_json("/api/update_row", {
-                "server":      self.SERVER,
-                "database":    self.DATABASE,
-                "table":       self.TABLE,
-                "pkValues":    self._pk(),
-                "columnNames": self._col_names(),
-                "data":        {"match_digest": "^SELECT.*", "comment": "test-rule"},
-            }).json()
-            self.assertTrue(upd.get("success"), upd.get("error"))
-        finally:
-            del_result = self._delete()
-            self.assertTrue(del_result.get("success"), del_result.get("error"))
+        upd = self.s.post_json("/api/update_row", {
+            "server":      self.SERVER,
+            "database":    self.DATABASE,
+            "table":       self.TABLE,
+            "pkValues":    self._pk(),
+            "columnNames": self._col_names(),
+            "data":        {"match_digest": "^SELECT.*", "comment": "test-rule"},
+        }).json()
+        self.assertTrue(upd.get("success"), upd.get("error"))
+        row = self._fetch_row()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["comment"], "test-rule")
+        del_result = self._delete()
+        self.assertTrue(del_result.get("success"), del_result.get("error"))
+        self.assertIsNone(self._fetch_row())
 
 
 class TestInlinePrimaryKeyUpdate(unittest.TestCase):

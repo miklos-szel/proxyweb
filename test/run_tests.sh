@@ -38,7 +38,6 @@ mkdir -p "$LOG_DIR"
 
 LOG_FILE="$LOG_DIR/last_run.log"
 TMPOUT=$(mktemp)
-trap 'rm -f "$TMPOUT"' EXIT
 
 # ---------------------------------------------------------------------------
 # Cleanup / teardown trap
@@ -77,18 +76,34 @@ echo "==> Building and starting stack (this may take a few minutes on first run)
 docker compose up -d --build --wait
 
 # ---------------------------------------------------------------------------
+# Run local unit tests inside the built proxyweb image (has app deps)
+# ---------------------------------------------------------------------------
+
+echo ""
+echo "==> Running unit tests inside proxyweb container..."
+echo ""
+
+set +e
+docker compose exec -T proxyweb python3 -m unittest discover -s test/unit -v 2>&1 | tee "$TMPOUT"
+UNIT_EXIT=${PIPESTATUS[0]}
+
+# ---------------------------------------------------------------------------
 # Run tests inside the test-runner container — output goes to terminal;
 # captured separately for error logging.
 # ---------------------------------------------------------------------------
 
 echo ""
-echo "==> Running tests inside test-runner container..."
+echo "==> Running integration tests inside test-runner container..."
 echo ""
 
-set +e
-docker compose --profile tests run --rm --build test-runner 2>&1 | tee "$TMPOUT"
-TEST_EXIT=${PIPESTATUS[0]}
+docker compose --profile tests run --rm --build test-runner 2>&1 | tee -a "$TMPOUT"
+INTEG_EXIT=${PIPESTATUS[0]}
 set -e
+
+TEST_EXIT=0
+if [[ $UNIT_EXIT -ne 0 || $INTEG_EXIT -ne 0 ]]; then
+    TEST_EXIT=1
+fi
 
 # ---------------------------------------------------------------------------
 # On failure: write a focused error log with tracebacks + service diagnostics
@@ -143,3 +158,5 @@ else
     echo ""
     echo "==> All tests passed. Log written to: $LOG_FILE"
 fi
+
+exit "$TEST_EXIT"

@@ -28,20 +28,21 @@
         text-align: center;
     }
 
-    /* Style for active database in main menu */
+    .navbar-nav .nav-link {
+        border: 2px solid transparent;
+    }
+
+    /* Style for active database in main menu (same height as inactive links) */
     .navbar-nav .nav-link.active {
-        border: 2px solid var(--primary-color);
+        border-color: var(--primary-color);
         border-radius: 6px;
-        padding: 0.5rem 0.875rem;
         background-color: rgba(71, 85, 105, 0.1);
     }
 </style>
 
-{# The navbar renders on every page, including ones reached directly by URL,
-   so every session key it reads must tolerate a session that has not been
-   through / yet. #}
-{% set nav_dblist = session.get('dblist', {}).get(session.get('server'), {}) %}
-<nav class="navbar navbar-expand-lg navbar-dark fixed-top{% if prod_warning_enabled and 'prod' in (session.get('server') or '')|lower %} prod-warning{% endif %}">
+{# Navbar metadata comes from the per-request context processor (inject_nav_context),
+   keeping bulky table lists out of the 4 KB Flask session cookie. #}
+<nav class="navbar navbar-expand-lg navbar-light fixed-top{% if prod_warning_enabled and 'prod' in (session.get('server') or '')|lower %} prod-warning{% endif %}">
     <div class="container-fluid">
         <a class="navbar-brand d-flex align-items-center" href="/">
             <img src="/static/images/app_icon.png" alt="App Icon" class="app-icon me-2">
@@ -64,6 +65,11 @@
                         Disk
                     </a>
                     <ul class="dropdown-menu" aria-labelledby="navbarDisk">
+                        {% if nav_dblist['disk']|length > 8 %}
+                        <li class="dropdown-table-filter-wrap">
+                            <input type="text" class="dropdown-table-filter" placeholder="Filter tables..." aria-label="Filter Disk tables" onclick="event.stopPropagation()" oninput="filterDropdownTables(this)">
+                        </li>
+                        {% endif %}
                         {% for item in nav_dblist['disk'] %}
                             <li>
                                 {% if session.get('database', '') == 'disk' and item == session.get('table', '') %}
@@ -90,6 +96,11 @@
                         Memory
                     </a>
                     <ul class="dropdown-menu" aria-labelledby="navbarMemory">
+                        {% if nav_dblist['main']|length > 8 %}
+                        <li class="dropdown-table-filter-wrap">
+                            <input type="text" class="dropdown-table-filter" placeholder="Filter tables..." aria-label="Filter Memory tables" onclick="event.stopPropagation()" oninput="filterDropdownTables(this)">
+                        </li>
+                        {% endif %}
                         {% for item in nav_dblist['main'] %}
                             {% if not item.startswith('runtime_') %}
                             <li>
@@ -125,6 +136,11 @@
                         Runtime
                     </a>
                     <ul class="dropdown-menu" aria-labelledby="navbarRuntime">
+                        {% if runtime_tables|length > 8 %}
+                        <li class="dropdown-table-filter-wrap">
+                            <input type="text" class="dropdown-table-filter" placeholder="Filter tables..." aria-label="Filter Runtime tables" onclick="event.stopPropagation()" oninput="filterDropdownTables(this)">
+                        </li>
+                        {% endif %}
                         {% for item in runtime_tables|sort %}
                             <li>
                                 {% if session.get('database', '') == 'main' and item == session.get('table', '') %}
@@ -153,6 +169,11 @@
                             {{ key }}
                         </a>
                         <ul class="dropdown-menu" aria-labelledby="navbar{{ loop.index }}">
+                            {% if value|length > 8 %}
+                            <li class="dropdown-table-filter-wrap">
+                                <input type="text" class="dropdown-table-filter" placeholder="Filter tables..." aria-label="Filter {{ key }} tables" onclick="event.stopPropagation()" oninput="filterDropdownTables(this)">
+                            </li>
+                            {% endif %}
                             {% for item in value %}
                                 <li>
                                     {% if key == session.get('database', '') and item == session.get('table', '') %}
@@ -196,26 +217,13 @@
                         </li>
                         {% if session.get('role') != 'readonly' %}
                         <li><hr class="dropdown-divider"></li>
+                        {% for cmd in admin_misc_commands() %}
                         <li>
-                            <button type="button" class="dropdown-item" onclick="executeProxySQLCommand('Load Memory to Runtime', 'LOAD MYSQL USERS TO RUNTIME;LOAD MYSQL SERVERS TO RUNTIME;LOAD MYSQL QUERY RULES TO RUNTIME;LOAD MYSQL VARIABLES TO RUNTIME;LOAD ADMIN VARIABLES TO RUNTIME;LOAD PROXYSQL SERVERS TO RUNTIME;LOAD SCHEDULER TO RUNTIME;');">
-                                <i class="fas fa-upload me-2"></i>Load Memory to Runtime
+                            <button type="button" class="dropdown-item" onclick='executeProxySQLCommand({{ cmd["title"]|tojson }}, {{ cmd["sql"]|tojson }});'>
+                                <i class="fas {{ cmd['icon'] }} me-2"></i>{{ cmd['title'] }}
                             </button>
                         </li>
-                        <li>
-                            <button type="button" class="dropdown-item" onclick="executeProxySQLCommand('Save Memory to Disk', 'SAVE MYSQL USERS TO DISK;SAVE MYSQL SERVERS TO DISK;SAVE MYSQL QUERY RULES TO DISK;SAVE MYSQL VARIABLES TO DISK;SAVE ADMIN VARIABLES TO DISK;SAVE PROXYSQL SERVERS TO DISK;SAVE SCHEDULER TO DISK;');">
-                                <i class="fas fa-save me-2"></i>Save Memory to Disk
-                            </button>
-                        </li>
-                        <li>
-                            <button type="button" class="dropdown-item" onclick="executeProxySQLCommand('Load Disk to Memory', 'LOAD MYSQL USERS FROM DISK;LOAD MYSQL SERVERS FROM DISK;LOAD MYSQL QUERY RULES FROM DISK;LOAD MYSQL VARIABLES FROM DISK;LOAD ADMIN VARIABLES FROM DISK;LOAD PROXYSQL SERVERS FROM DISK;LOAD SCHEDULER FROM DISK;');">
-                                <i class="fas fa-download me-2"></i>Load Disk to Memory
-                            </button>
-                        </li>
-                        <li>
-                            <button type="button" class="dropdown-item" onclick="executeProxySQLCommand('Load Runtime to Memory', 'LOAD MYSQL USERS TO MEMORY;LOAD MYSQL SERVERS TO MEMORY;LOAD MYSQL QUERY RULES TO MEMORY;LOAD MYSQL VARIABLES TO MEMORY;LOAD ADMIN VARIABLES TO MEMORY;LOAD PROXYSQL SERVERS TO MEMORY;LOAD SCHEDULER TO MEMORY;');">
-                                <i class="fas fa-arrow-down me-2"></i>Load Runtime to Memory
-                            </button>
-                        </li>
+                        {% endfor %}
                         <li><hr class="dropdown-divider"></li>
                         <li>
                             <a class="dropdown-item" href="/{{ session.get('server', '') }}/dump/">
@@ -237,7 +245,7 @@
                         {{ session.get('server', '') }}
                     </a>
                     <ul class="dropdown-menu dropdown-menu-end" aria-labelledby="navbarServers">
-                        {% for item in session.get('servers', []) %}
+                        {% for item in nav_servers %}
                             {% if item == session.get('server', '') %}
                                 <li>
                                     <span class="dropdown-item active" aria-current="true">
@@ -245,8 +253,19 @@
                                     </span>
                                 </li>
                             {% else %}
+                                {% if request.endpoint == 'render_config_diff' %}
+                                    {% set switch_href = '/' ~ item ~ '/config_diff/' %}
+                                {% elif request.endpoint == 'adhoc_report' %}
+                                    {% set switch_href = '/' ~ item ~ '/adhoc/' %}
+                                {% elif request.endpoint == 'query_history' %}
+                                    {% set switch_href = '/' ~ item ~ '/query_history/' %}
+                                {% elif session.get('database') and session.get('table') %}
+                                    {% set switch_href = '/' ~ item ~ '/' ~ session.get('database', '') ~ '/' ~ session.get('table', '') ~ '/' %}
+                                {% else %}
+                                    {% set switch_href = '/' ~ item ~ '/' %}
+                                {% endif %}
                                 <li>
-                                    <a class="dropdown-item" href="/{{ item }}/{% if session.get('database') and session.get('table') %}{{ session.get('database', '') }}/{{ session.get('table', '') }}/{% endif %}">
+                                    <a class="dropdown-item" href="{{ switch_href }}">
                                         <i class="fas fa-server me-2"></i>{{ item }}
                                     </a>
                                 </li>
@@ -255,6 +274,14 @@
                     </ul>
                 </li>
                 <!-- servers menu end -->
+
+                {% if session.get('read_only') or session.get('role') == 'readonly' %}
+                <li class="nav-item me-2">
+                    <span class="navbar-readonly-badge" title="Read-only mode active">
+                        <i class="fas fa-lock me-1"></i>Read-Only
+                    </span>
+                </li>
+                {% endif %}
 
                 {% if session.get('role') != 'readonly' %}
                 <li class="nav-item me-2">
@@ -265,8 +292,11 @@
                 {% endif %}
 
                 <li class="nav-item">
-                    <a class="nav-link" href="/logout" title="Logout" aria-label="Logout">
+                    <a class="nav-link" href="/logout" title="Logout ({{ current_user_label }})" aria-label="Logout">
                         <i class="fas fa-sign-out-alt"></i>
+                        {% if current_user_label %}
+                        <span class="d-none d-xl-inline ms-1 small text-muted">{{ current_user_label }}</span>
+                        {% endif %}
                     </a>
                 </li>
 
@@ -285,8 +315,30 @@
     </div>
 </nav>
 
-<main class="container-fluid mt-5">
+<main class="container-fluid mt-3">
+    {% with flashed = get_flashed_messages(with_categories=true) %}
+        {% if flashed %}
+            {% for category, msg in flashed %}
+            <div class="alert alert-{{ 'danger' if category == 'error' else category }} alert-dismissible fade show py-2 px-3 mb-3" role="alert">
+                {{ msg }}
+                <button type="button" class="btn-close py-2" data-bs-dismiss="alert" aria-label="Close"></button>
+            </div>
+            {% endfor %}
+        {% endif %}
+    {% endwith %}
     {% block show_table_info %}{% endblock %}
     {% block show_adhoc_report %}{% endblock %}
 </main>
+
+<script>
+function filterDropdownTables(input) {
+    const term = input.value.trim().toLowerCase();
+    const menu = input.closest('.dropdown-menu');
+    if (!menu) return;
+    menu.querySelectorAll('li:not(.dropdown-table-filter-wrap)').forEach(li => {
+        const text = li.textContent.trim().toLowerCase();
+        li.style.display = (!term || text.includes(term)) ? '' : 'none';
+    });
+}
+</script>
 {% endblock %}

@@ -8,6 +8,8 @@ Tagged releases live at <https://github.com/miklos-szel/proxyweb/releases>.
 
 ## [Unreleased]
 
+## [2.6.0] — 2026-12-07
+
 ### Added
 - Quick Queries has LOAD/SAVE menus per module, following the ProxySQL
   admin-commands docs: MySQL Servers & Hostgroups, Users, Query Rules and
@@ -17,12 +19,51 @@ Tagged releases live at <https://github.com/miklos-szel/proxyweb/releases>.
   `mysql_servers`) gets no PostgreSQL menus and vice versa; with both,
   everything is offered.
 - The test config ships example `update_config` quick queries.
+- **Schema-aware inline editing & `NULL` display:** Inline row editors now
+  render `<select>` dropdowns for columns with SQL `CHECK` constraints
+  (e.g., `mysql_servers.status`, boolean `0`/`1` flags), and `NULL` values
+  render as styled `NULL` pills instead of raw Python `"None"`.
+- **SQL editor & table browser usability:** Preserves the last submitted SQL
+  in the editor, supports `Ctrl+Enter` / `Cmd+Enter` execution, auto-expands
+  on errors/messages or `?sql=` links, keeps the editor available (SELECT-only)
+  for admins on read-only servers, and adds a client-side **Export CSV** button.
+- **Settings UI improvements:** Added a **Test Connection** button per server
+  card (`POST /settings/test_connection/`), editable **Config Diff Skip
+  Variables** under Global Settings, password visibility toggles, and
+  Escape/backdrop dismissal for the Import modal.
+- **Config diff & navigation usability:** Added full PostgreSQL (`pgsql_*`),
+  hostgroup, and `restapi_routes` module mappings, one-click inline **Skip
+  Variable** buttons, a **Copy SQL** button in the command confirmation modal,
+  an "All configuration layers are in sync" state, navbar dropdown table
+  filters, a Read-Only indicator, logged-in user label, and route preservation
+  when switching servers.
+- **Query history enhancements:** Clicking a SQL cell expands/collapses full
+  query text, an **Open in SQL Editor** button loads the query directly into
+  the editor, and Okta SSO queries now record the user's SSO identity.
+- **Local unit test suite (`test/unit/`):** Added fast pure-Python unit tests
+  for `mdb.py`, `oidc.py`, `app.py` helpers, and query-history I/O, wired to
+  `make test-unit` and executed inside `test/run_tests.sh`.
+
+### Performance
+- **Trimmed Flask session cookie:** Moved bulky per-server table listings
+  (`dblist`), `misc` shortcuts, `history`, and `servers` out of the 4 KB
+  signed cookie into a per-request context processor backed by a short-TTL
+  server-side cache, preventing cookie-overflow logouts and CSRF failures.
+- **Per-request ProxySQL connection reuse & config memoization:** `db_connect()`
+  now reuses open handles on `g.db` within a request (eliminating repeated TCP
+  handshakes and ProxySQL 3.x autocommit retries), and request-scoped config
+  caching avoids repeated `os.stat()` + `deepcopy()` calls.
+- Added `searchDelay: 350` to server-side DataTables, eliminated per-cell
+  `mouseover` DOM scans, and replaced DOM-allocating `escapeHtml()` in
+  `config_diff.html`.
 
 ### Fixed
 - Multi-statement quick queries load into the SQL editor one statement per
   line, without the leading space on every line after the first; a `;`
   inside a string literal no longer splits the line.
-- The Quick Queries dropdown was clipped by the SQL editor card.
+- The Quick Queries dropdown was clipped by the SQL editor card, its floating
+  submenus failed to close when the main dropdown closed, and submenus could
+  overflow off-screen.
 - An unreadable or malformed query-history file was treated as empty when
   appending, so the next query overwrote the whole history. Appends now
   leave the file alone and log the error; a missing file still starts a
@@ -34,15 +75,56 @@ Tagged releases live at <https://github.com/miklos-szel/proxyweb/releases>.
 - Clearing the query history while another query was being recorded could
   bring the old history back; both now take the same lock.
 - A failing Quick Queries backend probe no longer empties the navigation.
-- A CSRF token with non-ASCII characters returned 500 instead of 403.
+- Non-ASCII characters in CSRF tokens, login credentials, or OIDC `state`
+  parameters returned 500 instead of 403/invalid credentials/state error.
 - An invalid `PROXYWEB_SERVER_<NAME>_PORT` is logged once, not on every
   config read.
 - A raw-YAML draft restored after a rejected save is marked unsaved, so
   leaving the page warns before discarding it.
+- Navbar Misc menu's "Load Runtime to Memory" sent invalid `LOAD ... TO MEMORY`
+  syntax (fixed to `SAVE ... TO MEMORY`) and hardcoded `MYSQL` commands even
+  on PostgreSQL-only servers.
+- Saving from the structured Settings UI silently wiped
+  `global.config_diff_skip_variable`, dropped `hide_tables` patterns on
+  delete+add index collision, failed on multiline SQL/info values or YAML
+  reserved words in `format_yaml_value()`, and ignored structural removals in
+  dirty tracking.
+- Mixed-page DataTables redraws (e.g. searching/sorting `global_variables`)
+  could omit the actions cell and shift columns left by one; `saveRow()` now
+  updates `row.dataset.rowData` so consecutive edits/deletes on edited PKs
+  work; `deleteRow()` removes rows through DataTables so they don't reappear;
+  `addNewRow()`/`saveNewRow()` now apply column-0 defaults and real NOT NULL
+  validation.
+- Ad-hoc `SELECT` results rendered in `show_table_info.html` no longer attach
+  table Edit/Delete/Copy controls for the underlying table.
+- Config Diff hid mutating controls for read-only users/servers, replaced the
+  blind 3-second refresh timer with a post-execution callback, fixed split
+  `mysql_users` row collisions, raised the Skip Variables modal above the
+  fixed navbar, isolated Cancel drafts, and fixed sticky table borders.
+- Flashed messages (`login_required`, dump errors, empty-servers warning) are
+  now rendered in templates instead of being dropped or trapped in cookies;
+  `GET /login` no longer clears active sessions/flash messages.
+- Fixed `GET /settings/save/` returning 400 instead of 405, optional missing
+  `global.read_only` crashing `get_read_only()`, negative SQL `DEFAULT`
+  parsing (`DEFAULT -1`), broken `fa-rows` icon, mobile `.btn { width: 100% }`
+  stretching table icon buttons, and `misc/entry.sh` missing `exec` on
+  `gunicorn`.
+- Fixed `test/run_tests.sh` exiting `0` even when tests failed, and
+  strengthened weak/tautological integration tests.
+- Fixed bare-metal systemd installation (`Makefile` + `misc/proxyweb.service`):
+  now installs `default-mysql-client` (required for writes & backups), creates
+  and `chown`s `data/history` for query history, handles missing `mysql` /
+  `mysqldump` binaries gracefully, makes `sudo make install` idempotent without
+  clobbering existing `config.yml`, runs `systemctl daemon-reload` on
+  `uninstall`, uses `Restart=on-failure`, and supports `/usr/local/proxyweb/.env`
+  overrides (`WEBSERVER_PORT`, `WEBSERVER_WORKERS`, `WEBSERVER_THREADS`,
+  `PROXYWEB_*`).
 
 ### Security
 - Debug logging of row edits and other writes records the server and the
   operation keyword only, not the SQL (which can contain passwords).
+- `/api/execute_proxysql_command` now returns HTTP 403 (matching other write
+  endpoints) when invoked by a read-only user or against a read-only server.
 
 ## [2.5.0] — 2026-11-12
 

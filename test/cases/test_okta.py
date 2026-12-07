@@ -171,6 +171,16 @@ class TestOktaLoginFlow(_OktaConfigMixin, unittest.TestCase):
         self.assertIn("sso_error=state", resp.headers["Location"])
         self.assert_not_logged_in(sess)
 
+    def test_callback_non_ascii_state_rejected_not_500(self):
+        """Regression: non-ASCII state param previously raised TypeError in hmac.compare_digest."""
+        sess = requests.Session()
+        self.start_flow(sess)
+        resp = sess.get(f"{BASE_URL}/login/okta/callback?code=x&state=st%C3%A9te",
+                        allow_redirects=False, timeout=10)
+        self.assertEqual(resp.status_code, 302)
+        self.assertIn("sso_error=state", resp.headers["Location"])
+        self.assert_not_logged_in(sess)
+
     def test_callback_without_prior_flow_rejected(self):
         sess = requests.Session()
         resp = sess.get(f"{BASE_URL}/login/okta/callback?code=x&state=y",

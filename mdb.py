@@ -30,6 +30,7 @@ import yaml
 import subprocess
 import re
 import json
+import time
 from datetime import datetime, timezone
 
 _LOG_LEVEL = logging.DEBUG if os.environ.get('PROXYWEB_DEBUG', '0') == '1' else logging.INFO
@@ -295,14 +296,61 @@ sql_get_databases = "show databases"
 _config_cache = {}
 _config_cache_lock = threading.Lock()
 
+# Server-side cache for per-server database/table listings and Quick Query
+# protocols so navbar metadata does not bloat the 4 KB Flask session cookie.
+_nav_cache = {}
+_nav_cache_lock = threading.Lock()
+NAV_CACHE_TTL = 60
+
 
 def invalidate_config_cache(config=None):
-    """Drop the cached parse of ``config`` (or of every file when None)."""
+    """Drop the cached parse of ``config`` (or of every file when None) and
+    clear the navbar metadata cache."""
     with _config_cache_lock:
         if config is None:
             _config_cache.clear()
         else:
             _config_cache.pop(config, None)
+    with _nav_cache_lock:
+        _nav_cache.clear()
+
+
+def get_cached_nav_data(db, server, refresh=False):
+    """Return ``(dblist_for_server, protocols)`` from a short-TTL server-side
+    cache keyed by ``(server, hide_tables_tuple)``.
+
+    Returns ``({}, None)`` when the server is unreachable (never caching
+    failures so the next request retries).
+    """
+    cfg = get_config()
+    hide_key = tuple(_hide_tables_for(cfg, server))
+    cache_key = (server, hide_key)
+    now = time.monotonic()
+
+    if not refresh:
+        with _nav_cache_lock:
+            entry = _nav_cache.get(cache_key)
+            if entry and (now - entry[0]) < NAV_CACHE_TTL:
+                return entry[1], entry[2]
+
+    try:
+        all_dbs = get_all_dbs_and_tables(db, server)
+        server_dbs = all_dbs.get(server, {})
+    except ValueError as e:
+        logging.warning("Could not list tables for server %s: %s", server, e)
+        with _nav_cache_lock:
+            _nav_cache.pop(cache_key, None)
+        return {}, None
+
+    try:
+        protocols = get_quick_query_protocols(db, server)
+    except ValueError as e:
+        logging.warning("Could not detect Quick Query protocols for %s: %s", server, e)
+        protocols = None
+
+    with _nav_cache_lock:
+        _nav_cache[cache_key] = (now, server_dbs, protocols)
+    return server_dbs, protocols
 
 
 def get_config(config="config/config.yml", apply_env=True):
@@ -545,12 +593,21 @@ def dict_to_yaml(data, indent=0, prev_key=None):
 
 
 def _yaml_double_quote(value):
-    """Wrap a string in YAML double quotes, escaping ``\\`` and ``"`` so the
-    result round-trips. Without escaping, a value that requires quoting and
-    also contains a quote/backslash (e.g. ``SELECT a, "b"`` or ``c:\\path``)
-    would emit invalid YAML and the whole config save would be rejected."""
-    escaped = value.replace('\\', '\\\\').replace('"', '\\"')
+    """Wrap a string in YAML double quotes, escaping ``\\``, ``"``, and control
+    characters (``\\n``, ``\\r``, ``\\t``) so the result round-trips safely.
+    Without escaping, a value that requires quoting and also contains a quote,
+    backslash, or newline (e.g. ``SELECT a, "b"`` or multiline SQL) would emit
+    invalid or corrupted YAML."""
+    escaped = (value
+               .replace('\\', '\\\\')
+               .replace('"', '\\"')
+               .replace('\n', '\\n')
+               .replace('\r', '\\r')
+               .replace('\t', '\\t'))
     return f'"{escaped}"'
+
+
+_YAML_RESERVED_WORDS = frozenset({'true', 'false', 'null', 'yes', 'no', 'on', 'off', '~'})
 
 
 def format_yaml_value(value):
@@ -561,7 +618,10 @@ def format_yaml_value(value):
     - None becomes an empty quoted string `""`.
     - booleans become `true` or `false`.
     - integers and floats are converted via `str`.
-    - strings are returned unquoted unless they contain characters that require quoting, in which case they are wrapped in double quotes (with `\\` and `"` escaped).
+    - strings are returned unquoted unless they are empty, have leading/trailing
+      whitespace, contain control/YAML-significant characters, start with `-`/`'`,
+      or match YAML reserved scalar keywords, in which case they are wrapped in
+      double quotes (with `\\`, `"`, `\\n`, `\\r`, `\\t` escaped).
     - lists and other types are stringified and wrapped in double quotes.
 
     Returns:
@@ -574,15 +634,15 @@ def format_yaml_value(value):
     if isinstance(value, (int, float)):
         return str(value)
     if isinstance(value, str):
-        # Quote when the string contains YAML-significant characters. A bare
-        # '-' is dropped from this list so ordinary hostnames/values like
-        # ``my-db-host`` round-trip unquoted; a *leading* dash is still quoted
-        # below because it would otherwise read as a YAML sequence indicator.
-        # A double-quote/backslash forces quoting too, so the escaped form is
-        # emitted instead of a corrupt bare scalar.
+        if value == '':
+            return '""'
         special_chars = ['[', ']', ':', '{', '}', ',', '&', '*', '?', '|',
-                         '<', '>', '=', '!', '%', '@', '`', '#', '"', '\\']
-        if value.lstrip().startswith('-') or any(char in value for char in special_chars):
+                         '<', '>', '=', '!', '%', '@', '`', '#', '"', '\\',
+                         '\n', '\r', '\t']
+        if (value != value.strip()
+                or value.startswith(('-', "'"))
+                or value.lower() in _YAML_RESERVED_WORDS
+                or any(char in value for char in special_chars)):
             return _yaml_double_quote(value)
         return value
     if isinstance(value, list):
@@ -722,7 +782,21 @@ def _form_checkbox(value):
     return str(value).strip().lower() in ('on', 'true', '1', 'yes')
 
 
-def _form_global_section(form_data):
+def _form_indexed_list(form_data, field_prefix):
+    """Collect numbered '<field_prefix>_N' entries sorted by their numeric suffix."""
+    prefix = f'{field_prefix}_'
+    indexed = []
+    for key, value in form_data.items():
+        if not key.startswith(prefix) or not value:
+            continue
+        suffix = key[len(prefix):]
+        if suffix.isdigit():
+            indexed.append((int(suffix), value.strip()))
+    indexed.sort(key=lambda pair: pair[0])
+    return [val for _, val in indexed if val]
+
+
+def _form_global_section(form_data, existing_skip_vars=None):
     """Build the 'global' config section from form fields."""
     section = {}
     if 'global_default_server' in form_data:
@@ -738,13 +812,18 @@ def _form_global_section(form_data):
     hide_tables = _form_hide_tables(form_data, 'global')
     if hide_tables:
         section['hide_tables'] = hide_tables
+
+    if form_data.get('global_skip_variables_submitted') == '1':
+        skip_vars = _form_indexed_list(form_data, 'global_skip_variables')
+        section['config_diff_skip_variable'] = skip_vars
+    elif existing_skip_vars is not None:
+        section['config_diff_skip_variable'] = existing_skip_vars
     return section
 
 
 def _form_hide_tables(form_data, prefix):
     """Collect the numbered '<prefix>_hide_tables_N' entries from form fields."""
-    return [value for key, value in form_data.items()
-            if key.startswith(f'{prefix}_hide_tables_') and value]
+    return _form_indexed_list(form_data, f'{prefix}_hide_tables')
 
 
 def _form_servers_section(form_data):
@@ -765,7 +844,10 @@ def _form_servers_section(form_data):
             for field in ('host', 'user', 'passwd', 'port', 'db'):
                 value = form_data.get(f'server_{i}_dsn_{j}_{field}')
                 if value:
-                    dsn[field] = value
+                    if field == 'port' and str(value).strip().isdigit():
+                        dsn[field] = int(str(value).strip())
+                    else:
+                        dsn[field] = value
             if dsn:
                 server_config['dsn'].append(dsn)
 
@@ -838,7 +920,7 @@ def _form_misc_items(form_data, misc_type, unescape_newlines):
     return items
 
 
-def form_data_to_yaml(form_data):
+def form_data_to_yaml(form_data, existing_skip_vars=None):
     """
     Builds a full configuration YAML string from submitted form data.
 
@@ -846,6 +928,8 @@ def form_data_to_yaml(form_data):
 
     Parameters:
         form_data (dict): Mapping of form field names to string values as submitted by the UI.
+        existing_skip_vars (list | None): Existing global.config_diff_skip_variable list to
+            preserve when the submitted form does not explicitly manage skip variables.
 
     Returns:
         str: Complete YAML document (including header comment) representing the reconstructed configuration.
@@ -859,7 +943,7 @@ def form_data_to_yaml(form_data):
             misc[misc_type] = items
 
     config = {
-        'global': _form_global_section(form_data),
+        'global': _form_global_section(form_data, existing_skip_vars=existing_skip_vars),
         'servers': _form_servers_section(form_data),
         'auth': _form_passthrough_section(form_data, 'auth',
                                           ('admin_user', 'admin_password',
@@ -874,6 +958,11 @@ def form_data_to_yaml(form_data):
     okta = _form_okta_section(form_data)
     if okta:
         config['auth']['okta'] = okta
+
+    if 'SEND_FILE_MAX_AGE_DEFAULT' in config['flask']:
+        raw_age = str(config['flask']['SEND_FILE_MAX_AGE_DEFAULT']).strip()
+        if raw_age.isdigit():
+            config['flask']['SEND_FILE_MAX_AGE_DEFAULT'] = int(raw_age)
 
     # TEMPLATES_AUTO_RELOAD is a checkbox — store it as a real boolean instead
     # of the raw submitted string ('on').
@@ -907,24 +996,44 @@ def form_data_to_yaml(form_data):
     return header + yaml_content
 
 
-def db_connect(db, server, dictionary=True):
+def db_connect(db, server, dictionary=True, force_reconnect=False):
     """
-    Establishes a MySQL connection for the given server and stores the loaded configuration, connection, and cursor in the provided `db` dictionary.
+    Establishes (or reuses within the same request) a MySQL connection for the
+    given server and stores the loaded configuration, connection, and cursor in
+    the provided `db` dictionary.
 
     Parameters:
         db (dict): Mutable mapping where configuration (`'cnf'`), connection (`'conn'`) and cursor (`'cur'`) will be stored.
         server (str): Key identifying the server entry inside the loaded configuration's `servers` section.
         dictionary (bool): If True, create a cursor that returns rows as dictionaries.
+        force_reconnect (bool): If True, close any existing handle and open a fresh connection.
 
     Raises:
         ValueError: If a MySQL connector error or warning occurs while connecting or creating the cursor.
     """
     try:
+        previous = db.get('cnf') if isinstance(db.get('cnf'), dict) else None
+        if not force_reconnect and previous:
+            prev_info = (previous.get('servers') or {}).get(server)
+            existing_conn = prev_info.get('conn') if isinstance(prev_info, dict) else None
+            if existing_conn is not None:
+                try:
+                    if existing_conn.is_connected():
+                        old_cur = prev_info.get('cur')
+                        if old_cur is not None:
+                            try:
+                                old_cur.close()
+                            except Exception:
+                                pass
+                        prev_info['cur'] = existing_conn.cursor(dictionary=dictionary)
+                        return
+                except Exception:
+                    _close_handles(prev_info)
+
         # The connection and cursor live inside db['cnf'], so replacing that
         # dict wholesale orphaned any handle opened earlier in the request —
         # the teardown hook walks the *current* dict and never saw them. Carry
         # live handles across, and close the ones we are about to replace.
-        previous = db.get('cnf') if isinstance(db.get('cnf'), dict) else None
         cfg = get_config()
         if previous:
             for name, info in (previous.get('servers') or {}).items():
@@ -973,6 +1082,57 @@ def db_connect(db, server, dictionary=True):
 
     except (mysql.connector.Error, mysql.connector.Warning) as e:
         raise ValueError(e)
+
+
+def test_server_connection(dsn):
+    """Test connecting to a ProxySQL admin interface with the given DSN dict.
+
+    Returns ``{'success': True, 'message': ...}`` on success or
+    ``{'success': False, 'error': ...}`` on failure. Credentials are never
+    included in returned error messages.
+    """
+    host = str(dsn.get('host') or '').strip()
+    user = str(dsn.get('user') or '').strip()
+    passwd = str(dsn.get('passwd') or '')
+    db_name = str(dsn.get('db') or 'main').strip() or 'main'
+    raw_port = str(dsn.get('port') or '6032').strip()
+    if not host or not user:
+        return {'success': False, 'error': 'Host and user are required'}
+    try:
+        port = int(raw_port)
+    except ValueError:
+        return {'success': False, 'error': f'Invalid port: {raw_port!r}'}
+
+    conn = mysql.connector.MySQLConnection()
+    cur = None
+    try:
+        try:
+            conn.connect(host=host, port=port, user=user, passwd=passwd, db=db_name,
+                         raise_on_warnings=True, get_warnings=True, connection_timeout=3)
+        except mysql.connector.Error as err:
+            msg = str(err).lower()
+            if "unknown global variable" in msg and "@@session.autocommit" in msg and conn.is_connected():
+                pass
+            else:
+                raise
+        cur = conn.cursor()
+        cur.execute("SELECT @@admin-version")
+        row = cur.fetchone()
+        version = row[0] if row else ''
+        suffix = f" (ProxySQL {version})" if version else ""
+        return {'success': True, 'message': f"Connected to {host}:{port}{suffix}"}
+    except mysql.connector.Error as e:
+        return {'success': False, 'error': f"Connection failed ({e.errno or 'error'}): {e.msg}"}
+    except Exception as e:
+        logging.warning("test_server_connection failed for %s:%s: %s", host, port, e)
+        return {'success': False, 'error': 'Connection failed — check host, port, and credentials'}
+    finally:
+        for handle in (cur, conn):
+            if handle is not None:
+                try:
+                    handle.close()
+                except Exception:
+                    pass
 
 
 def should_hide_table(table_name, hide_patterns):
@@ -1093,6 +1253,37 @@ def admin_quick_queries(protocols=None):
              'sql': '\n'.join(cmd.format(m) + ';' for _, m in modules)}
             for cmd, what in _QUICK_QUERY_COMMANDS]})
     return menus
+
+
+def admin_misc_commands(protocols=None):
+    """Build protocol-aware global LOAD/SAVE actions for the navbar Misc menu.
+
+    Uses valid ProxySQL syntax for all four directions — notably
+    ``SAVE <module> TO MEMORY`` for runtime → memory (``LOAD ... TO MEMORY``
+    is a syntax error in ProxySQL).
+    """
+    active = [p for p in (protocols or ['mysql']) if p in _QUICK_QUERY_PROTOCOLS]
+    if not active:
+        active = ['mysql']
+    modules = []
+    for proto in active:
+        _, _, proto_modules = _QUICK_QUERY_PROTOCOLS[proto]
+        modules.extend(mod for _, mod in proto_modules)
+    modules.extend(['ADMIN VARIABLES', 'PROXYSQL SERVERS', 'SCHEDULER'])
+
+    def _join(template):
+        return ';'.join(template.format(m) for m in modules) + ';'
+
+    return [
+        {'title': 'Load Memory to Runtime', 'icon': 'fa-upload',
+         'sql': _join('LOAD {} TO RUNTIME')},
+        {'title': 'Save Memory to Disk', 'icon': 'fa-save',
+         'sql': _join('SAVE {} TO DISK')},
+        {'title': 'Load Disk to Memory', 'icon': 'fa-download',
+         'sql': _join('LOAD {} FROM DISK')},
+        {'title': 'Save Runtime to Memory', 'icon': 'fa-arrow-down',
+         'sql': _join('SAVE {} TO MEMORY')},
+    ]
 
 
 def get_all_dbs_and_tables(db, server):
@@ -1315,7 +1506,7 @@ def _query_config_layer(query_db, server, query):
         try:
             # A failed statement can leave the admin connection unusable; make
             # sure the remaining layers are not all reported as failures too.
-            db_connect(query_db, server=server, dictionary=False)
+            db_connect(query_db, server=server, dictionary=False, force_reconnect=True)
         except Exception as reconnect_error:
             logging.warning(f"config diff reconnect failed on {server}: {reconnect_error}")
         return {'row_count': 0, 'data': [], 'column_order': [], 'error': 'layer query failed'}
@@ -1590,8 +1781,16 @@ def get_table_content_paginated(db, server, database, table,
         try:
             # Get column names
             cur.execute(f"SELECT * FROM {_quote_ident(database)}.{_quote_ident(table)} LIMIT 0")
-            column_names = [i[0] for i in cur.description]
+            column_names = [i[0] for i in cur.description or []]
             cur.fetchall()  # consume empty result set before next query
+
+            if not column_names:
+                return {
+                    'recordsTotal': 0,
+                    'recordsFiltered': 0,
+                    'data': [],
+                    'column_names': [],
+                }
 
             # Clamp order column
             order_column = max(0, min(int(order_column), len(column_names) - 1))
@@ -1705,7 +1904,7 @@ def execute_adhoc_query(db, server, sql):
         db['cnf']['servers'][server]['cur'].execute(sql)
 
         content['rows'] = db['cnf']['servers'][server]['cur'].fetchall()
-        content['column_names'] = [i[0] for i in db['cnf']['servers'][server]['cur'].description]
+        content['column_names'] = [i[0] for i in db['cnf']['servers'][server]['cur'].description or []]
 
         return content
     except (mysql.connector.Error, mysql.connector.Warning) as e:
@@ -1802,11 +2001,10 @@ def get_read_only(server):
     """
     try:
         config = get_config()
-        if 'read_only' not in config['servers'][server]:
-            read_only = config['global']['read_only']
-        else:
-            read_only = config['servers'][server]['read_only']
-        return read_only
+        server_cfg = config['servers'][server]
+        if isinstance(server_cfg, dict) and 'read_only' in server_cfg:
+            return bool(server_cfg['read_only'])
+        return bool((config.get('global') or {}).get('read_only', False))
     except Exception:
         raise ValueError("Cannot get read_only status from the config file")
 
@@ -1853,6 +2051,9 @@ def execute_change(db, server, sql):
                   _sql_operation(sql), len(sql))
     try:
         proc = _run_mysql_cli(server, 'mysql', ['main'], input_sql=sql)
+    except FileNotFoundError:
+        logging.error("mysql CLI binary not found in PATH")
+        return "ERROR: mysql client binary not found in PATH (install default-mysql-client)"
     except subprocess.TimeoutExpired:
         logging.error("mysql CLI timed out after 30s for server %s", server)
         return "ERROR: mysql command timed out"
@@ -1915,6 +2116,9 @@ def dump_database(db, server):
             # doesn't support it, and the subprocess timeout covers hangs.
             'main',
         ] + tables, timeout=60)
+    except FileNotFoundError:
+        logging.error("mysqldump CLI binary not found in PATH")
+        raise ValueError("mysqldump client binary not found in PATH (install default-mysql-client)")
     except subprocess.TimeoutExpired:
         logging.error("mysqldump timed out after 60s for server %s", server)
         raise ValueError("mysqldump timed out")
@@ -2125,9 +2329,15 @@ def get_primary_key_columns(db, server, database, table_name):
 
     except Exception as e:
         logging.error(f"Error extracting primary key for {table_name}: {e}")
+        _safe_close_conn(db, server)
         return None
     finally:
-        _safe_close_conn(db, server)
+        try:
+            cur = (db.get('cnf') or {}).get('servers', {}).get(server, {}).get('cur')
+            if cur is not None:
+                cur.close()
+        except Exception:
+            pass
 
 
 def parse_column_definitions(create_table_sql):
@@ -2224,8 +2434,8 @@ def parse_column_definition(col_def):
         elif re.search(r'\bNULL\b', rest_after_type, re.IGNORECASE):
             nullable = True
 
-        # Extract DEFAULT value
-        default_match = re.search(r'\bDEFAULT\s+(\'\'|\'[^\']*\'|"[^"]*"|\w+|\d+)', rest_after_type, re.IGNORECASE)
+        # Extract DEFAULT value (including negative integers/floats such as DEFAULT -1)
+        default_match = re.search(r'\bDEFAULT\s+(\'\'|\'[^\']*\'|"[^"]*"|-?\d+(?:\.\d+)?|\w+)', rest_after_type, re.IGNORECASE)
         default_value = None
         if default_match:
             default_value = default_match.group(1).strip('\'"')

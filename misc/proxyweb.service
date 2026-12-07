@@ -1,14 +1,19 @@
 [Unit]
-Description=ProxyWeb a ProxySQL ui
-After=network.target
+Description=ProxyWeb - ProxySQL Web UI
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
 User=proxyweb
-WorkingDirectory=/usr/local/proxyweb/
-#ExecStart=/usr/local/proxyweb/bin/python3 app.py
-ExecStart=/usr/local/proxyweb/bin/gunicorn -b 0.0.0.0:5000 -w 2 --threads 2 wsgi:app
-Restart=on-abort
+WorkingDirectory=/usr/local/proxyweb
+Environment=WEBSERVER_PORT=5000
+Environment=WEBSERVER_WORKERS=2
+Environment=WEBSERVER_THREADS=2
+EnvironmentFile=-/usr/local/proxyweb/.env
+ExecStart=/usr/local/proxyweb/bin/gunicorn -b 0.0.0.0:${WEBSERVER_PORT} -w ${WEBSERVER_WORKERS} --threads ${WEBSERVER_THREADS} wsgi:app
+Restart=on-failure
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target

@@ -130,7 +130,7 @@
 
     .editor-controls .dropdown-item.has-submenu::after {
         content: '\f105';
-        font-family: 'Font Awesome 5 Free';
+        font-family: 'Font Awesome 6 Free';
         font-weight: 900;
         position: absolute;
         right: 0.75rem;
@@ -312,10 +312,12 @@
     }
 </style>
 
-{% if not session.get('read_only', False) or session.get('role') == 'readonly' %}
     <div class="sql-editor-card">
         <div class="sql-editor-header" onclick="toggleSqlEditor()">
             <h5><i class="fas fa-code"></i> SQL Query Editor
+                {% if session.get('read_only', False) %}
+                <span class="badge text-bg-warning fw-semibold ms-1" style="font-size: 0.72rem;">SELECT only</span>
+                {% endif %}
                 <button class="sql-editor-toggle" type="button" id="sqlEditorToggle" aria-expanded="false" aria-controls="sqlEditorCollapse" aria-label="Toggle SQL editor">
                     <i class="fas fa-chevron-right"></i>
                 </button>
@@ -343,13 +345,13 @@
                                 <i class="fas fa-bolt"></i> Quick Queries
                             </button>
                             <ul class="dropdown-menu" aria-labelledby="quickQueriesBtn">
-                                {% for item in session.get('misc', {})|sort if item != 'apply_config' %}
+                                {% for item in nav_misc|sort if item != 'apply_config' %}
                                     <li class="dropdown-submenu">
                                         <button type="button" class="dropdown-item has-submenu" aria-haspopup="true" aria-expanded="false">
                                             <i class="fas fa-folder me-2"></i>{{ item|replace('_', ' ')|title }}
                                         </button>
                                         <ul class="submenu">
-                                            {% for subitem in session.get('misc', {})[item] %}
+                                            {% for subitem in nav_misc[item] %}
                                                 <li>
                                                     <button type="button" class="dropdown-item" onclick="loadQueryWithInfo('{{ item }}_item_{{ loop.index }}', '{{ item }}_info_{{ loop.index }}'); return false;">
                                                         <i class="fas fa-bolt me-2"></i>{{ subitem['title'] }}
@@ -387,8 +389,8 @@
                                 <i class="fas fa-clock"></i> Query History
                             </button>
                             <ul class="dropdown-menu" aria-labelledby="historyBtn">
-                                {% if session.get('history', []) and session.get('history', [])|length > 0 %}
-                                    {% for item in session.get('history', [])[-10:]|reverse %}
+                                {% if nav_history and nav_history|length > 0 %}
+                                    {% for item in nav_history[-10:]|reverse %}
                                         <li>
                                             <button type="button" class="dropdown-item" onclick="loadQuery(window['history_item_{{ loop.index }}']); return false;">
                                                 <i class="fas fa-clock me-2"></i>{{ loop.index }}. {{ item|truncate(60, True) }}
@@ -403,18 +405,19 @@
                     </div>
                 </div>
 
-                <form action="/{{ session.get('server', '') }}/{{ session.get('database', '') }}/{{ session.get('table', '') }}/sql/" method="post">
+                <form id="sqlEditorForm" action="/{{ session.get('server', '') }}/{{ session.get('database', '') }}/{{ session.get('table', '') }}/sql/" method="post">
                     <input type="hidden" name="_csrf_token" value="{{ session.get('csrf_token', '') }}">
-                    <div class="mb-4">
-                        <textarea class="form-control font-monospace" name="sql" id="sql" rows="8" placeholder="Enter your SQL query here..."></textarea>
+                    <div class="mb-3">
+                        <textarea class="form-control font-monospace" name="sql" id="sql" rows="6" placeholder="Enter your SQL query here... (Ctrl+Enter to execute)">{{ submitted_sql or '' }}</textarea>
                     </div>
-                    <div class="d-flex gap-2">
+                    <div class="d-flex align-items-center gap-2 flex-wrap">
                         <button type="submit" class="btn btn-primary">
                             <i class="fas fa-play"></i> Execute Query
                         </button>
-                        <button type="button" class="btn btn-outline-secondary" onclick="document.getElementById('sql').value = '';">
+                        <button type="button" class="btn btn-outline-secondary" onclick="document.getElementById('sql').value = ''; document.getElementById('sql').focus();">
                             <i class="fas fa-eraser"></i> Clear
                         </button>
+                        <span class="text-muted small ms-2 d-none d-sm-inline">Tip: press <kbd>Ctrl</kbd>+<kbd>Enter</kbd> to run</span>
                     </div>
                 </form>
 
@@ -422,7 +425,7 @@
                     <div class="alert-custom alert-danger mt-3">
                         <i class="fas fa-exclamation-triangle me-2"></i>
                         <strong>Query Error</strong>
-                        <pre>{{ session.get('sql', '') }}</pre>
+                        <pre>{{ submitted_sql or '' }}</pre>
                         <strong>{{ error }}</strong>
                     </div>
                 {% endif %}
@@ -431,7 +434,7 @@
                     <div class="alert-custom alert-success mt-3">
                         <i class="fas fa-check-circle me-2"></i>
                         <strong>Success</strong>
-                        <pre>{{ session.get('sql', '') }}</pre>
+                        <pre>{{ submitted_sql or '' }}</pre>
                         <strong>{{ message }}</strong>
                     </div>
                 {% endif %}
@@ -443,14 +446,25 @@
             </div>
         </div>
     </div>
-{% endif %}
 
 <div class="table-container">
     <div class="table-header">
-        <h1 class="page-title">
-            <i class="fas fa-table"></i>
-            {{ session.get('table', '') }} Table
-        </h1>
+        <div class="d-flex align-items-center justify-content-between flex-wrap gap-2">
+            <h1 class="page-title">
+                <i class="fas fa-table"></i>
+                {% if is_query_result %}
+                    Query Result
+                    <a href="/{{ session.get('server', '') }}/{{ session.get('database', '') }}/{{ session.get('table', '') }}/" class="btn btn-outline-secondary btn-sm ms-2">
+                        <i class="fas fa-arrow-left me-1"></i>Back to {{ session.get('table', '') }}
+                    </a>
+                {% else %}
+                    {{ session.get('table', '') }} Table
+                {% endif %}
+            </h1>
+            <button type="button" class="btn btn-outline-secondary btn-sm" onclick="exportTableToCsv()" title="Export visible rows as CSV">
+                <i class="fas fa-file-csv me-1"></i>Export CSV
+            </button>
+        </div>
         <div class="table-stats">
             <div class="stat-item">
                 <i class="fas fa-database"></i>
@@ -465,8 +479,8 @@
                 <span><strong>Columns:</strong> {{ content['column_names']|length }}</span>
             </div>
             <div class="stat-item">
-                <i class="fas fa-rows"></i>
-                <span><strong>Rows:</strong> {{ content.get('row_count', content['rows']|length) }}</span>
+                <i class="fas fa-layer-group"></i>
+                <span><strong>Rows:</strong> <span id="table-row-count">{{ content.get('row_count', content['rows']|length) }}</span></span>
             </div>
         </div>
     </div>
@@ -481,12 +495,13 @@
     <script>
         var tableColumnNames = {{ content['column_names'] | tojson }};
         var serverSideMode = {{ content.get('server_side', False) | tojson }};
+        var isQueryResult = {{ (is_query_result | default(false)) | tojson }};
         var tableServer = {{ session.get('server', '') | tojson }};
         var tableDatabase = {{ session.get('database', 'main') | tojson }};
         var tableName = {{ session.get('table', '') | tojson }};
     </script>
 
-    <div>
+    <div class="table-scroll-wrapper">
         <table id="proxywebtable" class="table table-hover table-striped mb-0" aria-label="{{ session.get('table', '') }} table">
             <thead class="sticky-header">
                 <tr>
@@ -501,7 +516,9 @@
                     <tr>
                         {% for column in row %}
                             {% set col_name = content['column_names'][loop.index0] %}
-                            {% if col_name == 'digest_text' and column %}
+                            {% if column is none %}
+                                <td><span class="null-value" data-null="true">NULL</span></td>
+                            {% elif col_name == 'digest_text' and column %}
                                 {% set digest_val = column|string|trim %}
                                 <td style="white-space:normal;word-break:break-word;min-width:400px;max-width:700px;">
                                     {% if digest_val|length > 100 %}
@@ -687,8 +704,8 @@ function loadQueryWithInfo(sqlVarName, infoVarName) {
 }
 
 // Define SQL query variables and info variables for quick access
-{% for item in session.get('misc', {})|sort if item != 'apply_config' %}
-{% for subitem in session.get('misc', {})[item] %}
+{% for item in nav_misc|sort if item != 'apply_config' %}
+{% for subitem in nav_misc[item] %}
 window['{{ item }}_item_{{ loop.index }}'] = {{ subitem.get('sql', '')|tojson }};
 window['{{ item }}_info_{{ loop.index }}'] = {{ subitem.get('info', '')|tojson }};
 {% endfor %}
@@ -702,11 +719,42 @@ window['aqq_info_{{ menu_index }}_{{ loop.index }}'] = {{ subitem['info']|tojson
 {% endfor %}
 
 // Define history query variables
-{% if session.get('history', []) and session.get('history', [])|length > 0 %}
-{% for item in session.get('history', [])[-10:]|reverse %}
+{% if nav_history and nav_history|length > 0 %}
+{% for item in nav_history[-10:]|reverse %}
 window['history_item_{{ loop.index }}'] = {{ item|tojson }};
 {% endfor %}
 {% endif %}
+
+function exportTableToCsv() {
+    const table = document.getElementById('proxywebtable');
+    if (!table) return;
+    const headers = Array.from(table.querySelectorAll('thead th'))
+        .filter(th => !th.classList.contains('actions-header'))
+        .map(th => th.textContent.trim());
+    const csvEscape = (v) => {
+        const s = v === null || v === undefined ? '' : String(v);
+        return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+    };
+    const lines = [headers.map(csvEscape).join(',')];
+    table.querySelectorAll('tbody tr').forEach(tr => {
+        if (!isValidDataRow(tr)) return;
+        const cells = Array.from(tr.querySelectorAll('td:not(.edit-controls)'));
+        const rowVals = cells.map(td => {
+            const fullDigest = td.querySelector('.digest-full');
+            if (fullDigest) return fullDigest.textContent;
+            const val = extractCellValue(td);
+            return val === null ? '' : val;
+        });
+        lines.push(rowVals.map(csvEscape).join(','));
+    });
+    const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${tableServer || 'proxysql'}_${tableName || 'export'}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+}
 
 document.addEventListener('DOMContentLoaded', function() {
     // Ensure info panel is always collapsed on page load
@@ -750,6 +798,28 @@ document.addEventListener('DOMContentLoaded', function() {
             toggleButton.classList.remove('expanded');
         }
 
+        // Auto-expand editor when returning with an error, message, or ?sql= param
+        const urlSql = new URLSearchParams(window.location.search).get('sql');
+        if (urlSql) {
+            loadSqlIntoEditor(urlSql);
+        } else if ({{ (true if (error or message) else false) | tojson }} && !collapseElement.classList.contains('show')) {
+            collapseElement.classList.add('show');
+            toggleButton.setAttribute('aria-expanded', 'true');
+            toggleButton.classList.add('expanded');
+        }
+
+        // Ctrl+Enter / Cmd+Enter submits the SQL form from inside the textarea
+        const sqlTextarea = document.getElementById('sql');
+        const sqlForm = document.getElementById('sqlEditorForm');
+        if (sqlTextarea && sqlForm) {
+            sqlTextarea.addEventListener('keydown', function(e) {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                    e.preventDefault();
+                    sqlForm.submit();
+                }
+            });
+        }
+
         // Listen for collapse events and save state
         collapseElement.addEventListener('show.bs.collapse', function() {
             toggleButton.setAttribute('aria-expanded', 'true');
@@ -780,16 +850,25 @@ document.addEventListener('DOMContentLoaded', function() {
             document.body.appendChild(submenu);
         }
 
-        // Position after the dropdown has rendered
+        // Position after the dropdown has rendered, clamped within viewport bounds
         requestAnimationFrame(() => {
             const dropdownRect = trigger.closest('.dropdown-menu').getBoundingClientRect();
             const triggerRect = trigger.getBoundingClientRect();
 
-            submenu.style.left = (dropdownRect.right + 5) + 'px'; // Right of parent dropdown + gap
-            submenu.style.top = triggerRect.top + 'px';           // Align with the trigger item
-
             submenu.classList.add('show');
             trigger.classList.add('active');
+
+            const subRect = submenu.getBoundingClientRect();
+            let left = dropdownRect.right + 5;
+            if (left + subRect.width > window.innerWidth - 8) {
+                left = Math.max(8, dropdownRect.left - subRect.width - 5);
+            }
+            let top = triggerRect.top;
+            if (top + subRect.height > window.innerHeight - 8) {
+                top = Math.max(8, window.innerHeight - subRect.height - 8);
+            }
+            submenu.style.left = left + 'px';
+            submenu.style.top = top + 'px';
         });
     }
 
@@ -831,15 +910,13 @@ document.addEventListener('DOMContentLoaded', function() {
         });
     });
 
-    // Close all submenus when main dropdown closes
+    // Close all submenus when main dropdown closes (Bootstrap 5 fires
+    // hidden.bs.dropdown on the toggle element / parent .dropdown, not the <ul>)
     const mainDropdown = document.getElementById('quickQueriesBtn');
     if (mainDropdown) {
-        const dropdownElement = mainDropdown.nextElementSibling;
-        if (dropdownElement) {
-            dropdownElement.addEventListener('hidden.bs.dropdown', function() {
-                closeAllSubmenus();
-            });
-        }
+        mainDropdown.addEventListener('hidden.bs.dropdown', function() {
+            closeAllSubmenus();
+        });
     }
 });
 </script>

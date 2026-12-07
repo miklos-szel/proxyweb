@@ -92,6 +92,22 @@ class TestPgSQLServers(unittest.TestCase):
         self.s = ProxyWebSession()
         self.s.login()
         self.s.get(f"/{self.SERVER}/{self.DATABASE}/{self.TABLE}/")
+        self._delete()
+
+    def tearDown(self):
+        self._delete()
+
+    def _fetch_row(self):
+        body = self.s.get_table_data(
+            self.SERVER, self.DATABASE, self.TABLE,
+            **{"search[value]": self.TEST_HOST, "length": "100"},
+        )
+        cols = body["column_names"]
+        idx = cols.index("hostname")
+        for row in body["data"]:
+            if row[idx] == self.TEST_HOST:
+                return dict(zip(cols, row))
+        return None
 
     def _pk(self):
         return {
@@ -122,35 +138,39 @@ class TestPgSQLServers(unittest.TestCase):
         }).json()
 
     def test_insert_pgsql_server(self):
-        """Insert a row into pgsql_servers and verify success."""
+        """Insert a row into pgsql_servers and verify it persists."""
         result = self._insert()
         self.assertTrue(result.get("success"), result.get("error"))
-        self._delete()
+        row = self._fetch_row()
+        self.assertIsNotNone(row, "inserted pgsql_servers row not found on read-back")
+        self.assertEqual(str(row["port"]), str(self.TEST_PORT))
 
     def test_update_pgsql_server_weight(self):
-        """Update the weight column of a pgsql_servers row."""
-        self._insert()
-        try:
-            result = self.s.post_json("/api/update_row", {
-                "server":      self.SERVER,
-                "database":    self.DATABASE,
-                "table":       self.TABLE,
-                "pkValues":    self._pk(),
-                "columnNames": ["hostgroup_id", "hostname", "port", "weight",
-                                "status", "compression", "max_connections",
-                                "max_replication_lag", "use_ssl",
-                                "max_latency_ms", "comment"],
-                "data": {"weight": "10"},
-            }).json()
-            self.assertTrue(result.get("success"), result.get("error"))
-        finally:
-            self._delete()
+        """Update the weight column of a pgsql_servers row and verify persistence."""
+        self.assertTrue(self._insert().get("success"))
+        result = self.s.post_json("/api/update_row", {
+            "server":      self.SERVER,
+            "database":    self.DATABASE,
+            "table":       self.TABLE,
+            "pkValues":    self._pk(),
+            "columnNames": ["hostgroup_id", "hostname", "port", "weight",
+                            "status", "compression", "max_connections",
+                            "max_replication_lag", "use_ssl",
+                            "max_latency_ms", "comment"],
+            "data": {"weight": "10"},
+        }).json()
+        self.assertTrue(result.get("success"), result.get("error"))
+        row = self._fetch_row()
+        self.assertIsNotNone(row)
+        self.assertEqual(str(row["weight"]), "10")
 
     def test_delete_pgsql_server(self):
-        """Delete a row from pgsql_servers and verify success."""
-        self._insert()
+        """Delete a row from pgsql_servers and verify removal."""
+        self.assertTrue(self._insert().get("success"))
+        self.assertIsNotNone(self._fetch_row())
         result = self._delete()
         self.assertTrue(result.get("success"), result.get("error"))
+        self.assertIsNone(self._fetch_row(), "deleted pgsql_servers row still present")
 
     def test_table_view_shows_postgres_backends(self):
         """The postgres backends registered by init must appear."""
@@ -171,6 +191,22 @@ class TestPgSQLUsers(unittest.TestCase):
         self.s = ProxyWebSession()
         self.s.login()
         self.s.get(f"/{self.SERVER}/{self.DATABASE}/{self.TABLE}/")
+        self._delete()
+
+    def tearDown(self):
+        self._delete()
+
+    def _fetch_row(self):
+        body = self.s.get_table_data(
+            self.SERVER, self.DATABASE, self.TABLE,
+            **{"search[value]": self.TEST_USER, "length": "100"},
+        )
+        cols = body["column_names"]
+        idx = cols.index("username")
+        for row in body["data"]:
+            if row[idx] == self.TEST_USER:
+                return dict(zip(cols, row))
+        return None
 
     def _pk(self):
         return {
@@ -200,16 +236,18 @@ class TestPgSQLUsers(unittest.TestCase):
         }).json()
 
     def test_insert_pgsql_user(self):
-        """Insert a row into pgsql_users and verify success."""
+        """Insert a row into pgsql_users and verify persistence."""
         result = self._insert()
         self.assertTrue(result.get("success"), result.get("error"))
-        self._delete()
+        self.assertIsNotNone(self._fetch_row(), "inserted pgsql_users row not found")
 
     def test_delete_pgsql_user(self):
-        """Delete a row from pgsql_users and verify success."""
-        self._insert()
+        """Delete a row from pgsql_users and verify removal."""
+        self.assertTrue(self._insert().get("success"))
+        self.assertIsNotNone(self._fetch_row())
         result = self._delete()
         self.assertTrue(result.get("success"), result.get("error"))
+        self.assertIsNone(self._fetch_row(), "deleted pgsql_users row still present")
 
     def test_table_view_shows_pguser(self):
         """The pguser registered by init must appear."""

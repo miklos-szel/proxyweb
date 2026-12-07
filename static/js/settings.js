@@ -7,11 +7,14 @@
 const formState = {
     configData: {},
     serverCount: 0,
-    nextServerIndex: 0,  // monotonically increasing; never decremented
-    nextDsnIndex: {},    // per serverIndex; never decremented
-    nextMiscIndex: {},   // per misc type; never decremented
-    miscCount: {},       // dynamic misc section counters
-    dirty: false,        // true once the user edits anything not yet saved
+    nextServerIndex: 0,      // monotonically increasing; never decremented
+    nextDsnIndex: {},        // per serverIndex; never decremented
+    nextHideTableIndex: {},  // per section; never decremented
+    nextSkipVarIndex: 0,     // monotonically increasing; never decremented
+    nextMiscIndex: {},       // per misc type; never decremented
+    miscCount: {},           // dynamic misc section counters
+    dirty: false,            // true once the user edits anything not yet saved
+    rawDirty: false,         // true when raw YAML textarea has unsaved edits
 };
 
 /**
@@ -50,18 +53,21 @@ document.addEventListener('DOMContentLoaded', function() {
  * input on either editor and cleared on save, reset, and import.
  */
 function setupDirtyTracking() {
-    ['settings-form', 'settings-raw'].forEach(id => {
-        const el = document.getElementById(id);
-        if (el) {
-            el.addEventListener('input', () => { formState.dirty = true; });
-            el.addEventListener('change', () => { formState.dirty = true; });
-        }
-    });
+    const uiForm = document.getElementById('settings-form');
+    if (uiForm) {
+        uiForm.addEventListener('input', () => { formState.dirty = true; });
+        uiForm.addEventListener('change', () => { formState.dirty = true; });
+    }
+    const rawTextarea = document.getElementById('settings-raw');
+    if (rawTextarea) {
+        rawTextarea.addEventListener('input', () => { formState.dirty = true; formState.rawDirty = true; });
+        rawTextarea.addEventListener('change', () => { formState.dirty = true; formState.rawDirty = true; });
+    }
 
     // Submitting the raw YAML form is a save — don't block the navigation
     const rawForm = document.querySelector('#raw-yaml form');
     if (rawForm) {
-        rawForm.addEventListener('submit', () => { formState.dirty = false; });
+        rawForm.addEventListener('submit', () => { formState.dirty = false; formState.rawDirty = false; });
     }
 
     window.addEventListener('beforeunload', function(e) {
@@ -70,6 +76,28 @@ function setupDirtyTracking() {
             e.returnValue = '';
         }
     });
+
+    // Close Import modal on Escape
+    document.addEventListener('keydown', function(e) {
+        if (e.key === 'Escape') {
+            const modal = document.getElementById('importModal');
+            if (modal && modal.style.display === 'flex') {
+                closeImportModal();
+            }
+        }
+    });
+}
+
+function togglePasswordVisibility(inputId, button) {
+    const input = document.getElementById(inputId);
+    if (!input) return;
+    const isHidden = input.type === 'password';
+    input.type = isHidden ? 'text' : 'password';
+    const icon = button && button.querySelector('i');
+    if (icon) {
+        icon.classList.toggle('fa-eye', !isHidden);
+        icon.classList.toggle('fa-eye-slash', isHidden);
+    }
 }
 
 /**
@@ -111,6 +139,10 @@ function populateForm(config) {
     document.getElementById('global_read_only').checked = false;
     document.getElementById('global_prod_warning').checked = false;
     document.getElementById('global_hide_tables_container').innerHTML = '';
+    const skipVarsContainer = document.getElementById('global_skip_variables_container');
+    if (skipVarsContainer) skipVarsContainer.innerHTML = '';
+    formState.nextHideTableIndex = {};
+    formState.nextSkipVarIndex = 0;
 
     if (config.global) {
         const global = config.global;
@@ -128,11 +160,17 @@ function populateForm(config) {
         }
 
         if (global.hide_tables && Array.isArray(global.hide_tables)) {
-            global.hide_tables.forEach((table, index) => {
-                addHideTable('global', table);
+            global.hide_tables.forEach((table) => {
+                addHideTable('global', table, false);
             });
         } else {
-            addHideTable('global', '');
+            addHideTable('global', '', false);
+        }
+
+        if (global.config_diff_skip_variable && Array.isArray(global.config_diff_skip_variable)) {
+            global.config_diff_skip_variable.forEach((v) => {
+                addGlobalSkipVariable(v, false);
+            });
         }
     }
 
@@ -223,35 +261,24 @@ function populateForm(config) {
         }
     }
 
-    // Misc section - dynamically handle all misc sections
-    if (config.misc) {
-        const misc = config.misc;
+    // Misc section - always include standard sections even when config.misc is empty
+    const misc = (config.misc && typeof config.misc === 'object') ? config.misc : {};
+    const miscContainer = document.getElementById('misc_sections_container');
+    if (miscContainer) {
+        miscContainer.innerHTML = ''; // Clear existing content
 
-        // First, create the UI sections for each misc type
-        const miscContainer = document.getElementById('misc_sections_container');
-        if (miscContainer) {
-            miscContainer.innerHTML = ''; // Clear existing content
+        const standardTypes = ['update_config', 'adhoc_report'];
+        const existingTypes = Object.keys(misc).filter(k => Array.isArray(misc[k]));
+        const allTypes = [...new Set([...existingTypes, ...standardTypes])];
 
-            // Iterate over all keys in the misc object to create sections
-            Object.keys(misc).forEach(miscType => {
-                if (Array.isArray(misc[miscType])) {
-                    createMiscSection(miscType);
-                }
+        allTypes.forEach(miscType => {
+            createMiscSection(miscType);
+            formState.miscCount[miscType] = 0;
+            formState.nextMiscIndex[miscType] = 0;
+            const items = Array.isArray(misc[miscType]) ? misc[miscType] : [];
+            items.forEach(item => {
+                addMiscCommand(miscType, item, false);
             });
-        }
-
-        // Then populate with data
-        Object.keys(misc).forEach(miscType => {
-            if (Array.isArray(misc[miscType])) {
-                // Reset counters for this misc type
-                formState.miscCount[miscType] = 0;
-                formState.nextMiscIndex[miscType] = 0;
-
-                // Add each item
-                misc[miscType].forEach(item => {
-                    addMiscCommand(miscType, item);
-                });
-            }
         });
     }
 }
@@ -293,7 +320,7 @@ function createMiscSection(miscType) {
             <i class="${icon}"></i> ${label}
         </label>
         <div id="misc_${miscType}_container"></div>
-        <button type="button" class="btn btn-outline-primary btn-sm" onclick="addMiscCommand('${miscType}')" style="margin-top: 0.5rem;">
+        <button type="button" class="btn btn-outline-primary btn-sm" onclick="addMiscCommand('${miscType}', null, true)" style="margin-top: 0.5rem;">
             <i class="fas fa-plus"></i> Add Item
         </button>
     `;
@@ -322,7 +349,7 @@ function switchMode(mode, reload = true) {
         rawYaml.style.display = 'block';
         btnRawYaml.classList.add('active');
         btnUiEditor.classList.remove('active');
-        if (!reload) return;
+        if (!reload || formState.rawDirty) return;
         // Refresh the textarea with the current saved config
         fetch('/settings/export/')
             .then(jsonOrThrow)
@@ -356,10 +383,11 @@ function toggleSection(element) {
  *   @param {Array<string>} [serverData.hide_tables] - Array of table names to populate hide-table entries.
  * @returns {number} The assigned monotonic server index for the newly created card.
  */
-function addServer(serverName = '', serverData = null) {
+function addServer(serverName = '', serverData = null, markDirty = false) {
     const container = document.getElementById('servers_container');
     const serverIndex = formState.nextServerIndex++;
     formState.serverCount++;
+    if (markDirty) formState.dirty = true;
 
     const serverCard = document.createElement('div');
     serverCard.className = 'server-card';
@@ -372,8 +400,11 @@ function addServer(serverName = '', serverData = null) {
                 Server Configuration
             </h5>
             <div class="server-card-actions">
-                <button type="button" class="btn btn-outline-info btn-sm" onclick="expandServer('server-${serverIndex}')">
-                    <i class="fas fa-expand"></i> Expand
+                <button type="button" class="btn btn-outline-success btn-sm" onclick="testServerConnection(${serverIndex}, this)">
+                    <i class="fas fa-plug"></i> Test Connection
+                </button>
+                <button type="button" class="btn btn-outline-info btn-sm server-collapse-btn" onclick="expandServer('server-${serverIndex}', this)">
+                    <i class="fas fa-compress"></i> Collapse
                 </button>
                 <button type="button" class="btn btn-outline-danger btn-sm" onclick="removeServer('server-${serverIndex}')">
                     <i class="fas fa-trash"></i> Remove
@@ -406,7 +437,7 @@ function addServer(serverName = '', serverData = null) {
                 <i class="fas fa-eye-slash"></i> Hide Tables (Optional)
             </label>
             <div id="server_${serverIndex}_hide_tables_container"></div>
-            <button type="button" class="btn btn-outline-primary btn-sm" onclick="addHideTable('server_${serverIndex}')" style="margin-top: 0.5rem;">
+            <button type="button" class="btn btn-outline-primary btn-sm" onclick="addHideTable('server_${serverIndex}', '', true)" style="margin-top: 0.5rem;">
                 <i class="fas fa-plus"></i> Add Table
             </button>
         </div>
@@ -471,26 +502,66 @@ function removeServer(serverId) {
     if (serverCard) {
         serverCard.remove();
         formState.serverCount--;
+        formState.dirty = true;
         // formState.nextServerIndex is not decremented; server_count input keeps the
         // highest-ever-assigned index + 1 so the backend's range() covers all
         // remaining entries even when they are non-sequential
     }
 }
 
-/**
- * Toggle visibility of the form-group fields inside a server card.
- *
- * Shows hidden `.form-group` elements or hides visible ones within the server card
- * element identified by `serverId`.
- * @param {string} serverId - The DOM element id of the server card to toggle.
- */
-function expandServer(serverId) {
+function testServerConnection(serverIndex, button) {
+    const getVal = (field) => {
+        const el = document.getElementById(`server_${serverIndex}_dsn_0_${field}`);
+        return el ? el.value.trim() : '';
+    };
+    const payload = {
+        host: getVal('host'),
+        port: getVal('port') || '6032',
+        user: getVal('user'),
+        passwd: (document.getElementById(`server_${serverIndex}_dsn_0_passwd`) || {}).value || '',
+        db: getVal('db') || 'main',
+    };
+    setButtonLoading(button, true);
+    fetch('/settings/test_connection/', {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            'X-CSRF-Token': getCsrfToken(),
+        },
+        body: JSON.stringify(payload),
+    })
+    .then(jsonOrThrow)
+    .then(data => {
+        if (data.success) {
+            showSaveStatus('success', 'Connection OK', data.message || 'Connected successfully');
+        } else {
+            showSaveStatus('error', 'Connection Failed', data.error || 'Could not connect');
+        }
+    })
+    .catch(err => {
+        showSaveStatus('error', 'Connection Failed', err.message);
+    })
+    .finally(() => {
+        setButtonLoading(button, false);
+    });
+}
+
+function expandServer(serverId, button) {
     const serverCard = document.getElementById(serverId);
     if (serverCard) {
+        const collapsed = serverCard.dataset.collapsed === 'true';
+        const nextCollapsed = !collapsed;
+        serverCard.dataset.collapsed = String(nextCollapsed);
         const allFormGroups = serverCard.querySelectorAll('.form-group');
         allFormGroups.forEach(group => {
-            group.style.display = group.style.display === 'none' ? 'block' : 'none';
+            group.style.display = nextCollapsed ? 'none' : 'block';
         });
+        const btn = button || serverCard.querySelector('.server-collapse-btn');
+        if (btn) {
+            btn.innerHTML = nextCollapsed
+                ? '<i class="fas fa-expand"></i> Expand'
+                : '<i class="fas fa-compress"></i> Collapse';
+        }
     }
 }
 
@@ -544,8 +615,13 @@ function addDSN(serverIndex, dsnData = null, dsnIndex = null) {
             <div class="col-md-6">
                 <div class="form-group">
                     <label for="server_${serverIndex}_dsn_${index}_passwd">Password</label>
-                    <input type="password" id="server_${serverIndex}_dsn_${index}_passwd" name="server_${serverIndex}_dsn_${index}_passwd"
-                           class="form-control" placeholder="********" />
+                    <div class="input-group">
+                        <input type="password" id="server_${serverIndex}_dsn_${index}_passwd" name="server_${serverIndex}_dsn_${index}_passwd"
+                               class="form-control" placeholder="********" />
+                        <button type="button" class="btn btn-outline-secondary" onclick="togglePasswordVisibility('server_${serverIndex}_dsn_${index}_passwd', this)" aria-label="Toggle password visibility" title="Show/hide password">
+                            <i class="fas fa-eye"></i>
+                        </button>
+                    </div>
                 </div>
             </div>
         </div>
@@ -607,20 +683,25 @@ function updateDSNCount(serverIndex) {
  * @param {string} section - The section prefix whose hide-tables container to target (used to build the container id).
  * @param {string} [value=''] - Initial value for the new hide-table input.
  */
-function addHideTable(section, value = '') {
+function addHideTable(section, value = '', markDirty = false) {
     const containerId = `${section}_hide_tables_container`;
     const container = document.getElementById(containerId);
 
     if (!container) return;
 
-    const index = container.children.length;
+    // Monotonic index prevents key collisions after removing an earlier entry
+    if (!(section in formState.nextHideTableIndex)) {
+        formState.nextHideTableIndex[section] = 0;
+    }
+    const index = formState.nextHideTableIndex[section]++;
+    if (markDirty) formState.dirty = true;
 
     const item = document.createElement('div');
     item.className = 'array-item';
     item.innerHTML = `
         <input type="text" name="${section}_hide_tables_${index}" class="form-control"
-               placeholder="table_name" value="${escapeHtmlAttr(value)}" style="padding-right: 40px;" />
-        <button type="button" class="array-item-remove" onclick="this.parentElement.remove()" aria-label="Remove table pattern">
+               placeholder="table_name or regex" value="${escapeHtmlAttr(value)}" style="padding-right: 40px;" />
+        <button type="button" class="array-item-remove" onclick="removeArrayItem(this)" aria-label="Remove table pattern">
             <i class="fas fa-times"></i>
         </button>
     `;
@@ -628,16 +709,32 @@ function addHideTable(section, value = '') {
     container.appendChild(item);
 }
 
-/**
- * Add a misc command/query block to the UI for the given misc type.
- *
- * Updates internal counters for that misc type and the hidden `misc_{type}_count` input so new items use a monotonic index.
- * If `data` is provided, prefills the block's Title, Info, and SQL fields.
- *
- * @param {string} type - The misc type key used to find `misc_{type}_container` and name inputs.
- * @param {{title?: string, info?: string, sql?: string}=} data - Optional initial values to populate the new item's fields.
- */
-function addMiscCommand(type, data = null) {
+function addGlobalSkipVariable(value = '', markDirty = false) {
+    const container = document.getElementById('global_skip_variables_container');
+    if (!container) return;
+
+    const index = formState.nextSkipVarIndex++;
+    if (markDirty) formState.dirty = true;
+
+    const item = document.createElement('div');
+    item.className = 'array-item';
+    item.innerHTML = `
+        <input type="text" name="global_skip_variables_${index}" class="form-control"
+               placeholder="e.g. mysql-server_capabilities" value="${escapeHtmlAttr(value)}" style="padding-right: 40px;" />
+        <button type="button" class="array-item-remove" onclick="removeArrayItem(this)" aria-label="Remove skip variable">
+            <i class="fas fa-times"></i>
+        </button>
+    `;
+
+    container.appendChild(item);
+}
+
+function removeArrayItem(button) {
+    button.parentElement.remove();
+    formState.dirty = true;
+}
+
+function addMiscCommand(type, data = null, markDirty = false) {
     const containerId = `misc_${type}_container`;
     const container = document.getElementById(containerId);
 
@@ -651,6 +748,7 @@ function addMiscCommand(type, data = null) {
 
     const index = formState.nextMiscIndex[type]++;
     formState.miscCount[type]++;
+    if (markDirty) formState.dirty = true;
 
     // Create hidden counter if it doesn't exist
     let counter = document.getElementById(`misc_${type}_count`);
@@ -715,6 +813,7 @@ function addMiscCommand(type, data = null) {
 function removeMiscCommand(button, type) {
     button.parentElement.remove();
     formState.miscCount[type]--;
+    formState.dirty = true;
     // formState.nextMiscIndex[type] is not decremented; the hidden counter keeps the
     // highest-ever-assigned index + 1 so the backend's range() covers all
     // remaining entries even when they are non-sequential
@@ -757,6 +856,7 @@ function saveSettings() {
     .then(data => {
         if (data.success) {
             formState.dirty = false;
+            formState.rawDirty = false;
             showSaveStatus('success', 'Success!', 'Your settings have been saved successfully');
         } else {
             showSaveStatus('error', 'Error', data.error || 'Failed to save settings');

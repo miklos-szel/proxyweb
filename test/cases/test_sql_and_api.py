@@ -113,130 +113,20 @@ class TestReadOnlyServerSqlForm(unittest.TestCase):
 
 
 class TestAPIRowOperations(unittest.TestCase):
-    """API endpoints: insert, update, delete a row in mysql_servers."""
+    """Row API contract checks: runtime_ rejection and malformed body handling.
+
+    Full insert/update/delete persistence coverage lives in test_crud.py
+    (TestMySQLServers, TestQueryRules, TestInlinePrimaryKeyUpdate, TestCrossPkStyleEditing).
+    """
 
     SERVER   = SERVER
     DATABASE = "main"
     TABLE    = "mysql_servers"
 
-    # Test row we insert and then clean up
-    TEST_HOST      = "test-integration-host"
-    TEST_HG        = 99
-    TEST_PORT      = 3399
-
     def setUp(self):
-        """
-        Set up an authenticated ProxyWebSession and preload the table page to initialize CSRF token and session state.
-        
-        Creates a ProxyWebSession, logs in using the configured credentials, and fetches the table view for self.SERVER/self.DATABASE/self.TABLE so the session cookies and CSRF token are populated for subsequent requests.
-        """
         self.s = ProxyWebSession()
         self.s.login()
-        # Fetch table page to populate CSRF token and session state
         self.s.get(f"/{self.SERVER}/{self.DATABASE}/{self.TABLE}/")
-
-    # ------------------------------------------------------------------
-    # helpers
-    # ------------------------------------------------------------------
-
-    def _pk_values(self):
-        """
-        Return the primary key mapping for the test mysql_servers row.
-        
-        Returns:
-            dict: Mapping with keys "hostgroup_id", "hostname", and "port". Numeric values are converted to strings:
-                - "hostgroup_id": string representation of the test hostgroup id
-                - "hostname": test host name
-                - "port": string representation of the test port
-        """
-        return {
-            "hostgroup_id": str(self.TEST_HG),
-            "hostname":     self.TEST_HOST,
-            "port":         str(self.TEST_PORT),
-        }
-
-    def _column_names(self):
-        """
-        Get the ordered list of column names as shown on the table page.
-        
-        Returns:
-            list[str]: Column names in header order (order matters when constructing primary-key value lists).
-        """
-        resp = self.s.get(f"/{self.SERVER}/{self.DATABASE}/{self.TABLE}/")
-        # Extract column names from <th> in thead
-        return re.findall(r'<th[^>]*>(.*?)</th>', resp.text)
-
-    def _insert_test_row(self):
-        """
-        Insert a predefined test row into the configured server/database/table via the API and return the API response.
-        
-        The inserted row uses the test host, hostgroup, and port values defined on the test class.
-        
-        Returns:
-            dict: Parsed JSON response from the API describing the result of the insert operation.
-        """
-        resp = self.s.post_json("/api/insert_row", {
-            "server":      self.SERVER,
-            "database":    self.DATABASE,
-            "table":       self.TABLE,
-            "columnNames": ["hostgroup_id", "hostname", "port"],
-            "data":        {
-                "hostgroup_id": str(self.TEST_HG),
-                "hostname":     self.TEST_HOST,
-                "port":         str(self.TEST_PORT),
-            },
-        })
-        return resp.json()
-
-    def _delete_test_row(self):
-        """
-        Delete the test row from the configured server/database/table via the API.
-
-        Returns:
-            dict: The parsed JSON response from the `/api/delete_row` endpoint.
-        """
-        resp = self.s.post_json("/api/delete_row", {
-            "server":   self.SERVER,
-            "database": self.DATABASE,
-            "table":    self.TABLE,
-            "pkValues": self._pk_values(),
-        })
-        return resp.json()
-
-    # ------------------------------------------------------------------
-    # tests
-    # ------------------------------------------------------------------
-
-    def test_insert_row(self):
-        result = self._insert_test_row()
-        try:
-            self.assertTrue(result.get("success"), f"Insert failed: {result.get('error')}")
-        finally:
-            self._delete_test_row()
-
-    def test_delete_row(self):
-        self._insert_test_row()
-        result = self._delete_test_row()
-        self.assertTrue(result.get("success"), f"Delete failed: {result.get('error')}")
-
-    def test_update_row(self):
-        self._insert_test_row()
-        try:
-            resp = self.s.post_json("/api/update_row", {
-                "server":      self.SERVER,
-                "database":    self.DATABASE,
-                "table":       self.TABLE,
-                "pkValues":    self._pk_values(),
-                "columnNames": ["hostgroup_id", "hostname", "port", "weight",
-                                "status", "compression", "max_connections",
-                                "max_replication_lag", "use_ssl", "max_latency_ms",
-                                "comment"],
-                "data":        {"weight": "5"},
-            })
-            result = resp.json()
-            self.assertTrue(result.get("success"), f"Update failed: {result.get('error')}")
-        finally:
-            self._delete_test_row()
 
     def test_runtime_table_rejected(self):
         """runtime_ tables must be refused with 403."""
@@ -246,7 +136,7 @@ class TestAPIRowOperations(unittest.TestCase):
                 "server":   self.SERVER,
                 "database": self.DATABASE,
                 "table":    "runtime_mysql_servers",
-                "pkValues": self._pk_values(),
+                "pkValues": {"hostgroup_id": "99", "hostname": "test-host", "port": "3399"},
             },
             headers={
                 "Content-Type": "application/json",
@@ -258,8 +148,6 @@ class TestAPIRowOperations(unittest.TestCase):
 
     def test_missing_json_body_returns_400(self):
         """F8: missing JSON body must not crash the API (returns 400)."""
-        # Send application/json with an empty body — get_json(silent=True)
-        # returns None, the guard fires and returns 400.
         resp = self.s.session.post(
             f"{BASE_URL}/api/update_row",
             data=b"",

@@ -253,16 +253,11 @@
     }
 
     .collapsible-content {
-        max-height: 5000px;
-        overflow: visible;
-        transition: max-height 0.3s ease, opacity 0.3s ease;
-        opacity: 1;
+        display: block;
     }
 
     .collapsible.collapsed + .collapsible-content {
-        max-height: 0;
-        overflow: hidden;
-        opacity: 0;
+        display: none;
     }
 
     @media (max-width: 768px) {
@@ -323,6 +318,16 @@
 </div>
 
 <main class="container">
+    {% with flashed = get_flashed_messages(with_categories=true) %}
+        {% if flashed %}
+            {% for category, msg in flashed %}
+            <div class="alert alert-{{ 'danger' if category == 'error' else category }} alert-dismissible fade show py-2 px-3 mb-3" role="alert">
+                {{ msg }}
+                <button type="button" class="btn-close py-2" data-bs-dismiss="alert" aria-label="Close"></button>
+            </div>
+            {% endfor %}
+        {% endif %}
+    {% endwith %}
     {% if message %}
         <div class="alert alert-success-custom text-center" role="alert">
             <div class="alert-icon">
@@ -412,9 +417,21 @@
                                     <i class="fas fa-eye-slash"></i> Hide Tables
                                 </label>
                                 <div id="global_hide_tables_container"></div>
-                                <button type="button" class="btn btn-outline-primary btn-sm" onclick="addHideTable('global')" style="margin-top: 0.5rem;">
+                                <button type="button" class="btn btn-outline-primary btn-sm" onclick="addHideTable('global', '', true)" style="margin-top: 0.5rem;">
                                     <i class="fas fa-plus"></i> Add Table
                                 </button>
+                            </div>
+
+                            <div class="form-group">
+                                <label>
+                                    <i class="fas fa-filter"></i> Config Diff Skip Variables
+                                </label>
+                                <input type="hidden" name="global_skip_variables_submitted" value="1" />
+                                <div id="global_skip_variables_container"></div>
+                                <button type="button" class="btn btn-outline-primary btn-sm" onclick="addGlobalSkipVariable('', true)" style="margin-top: 0.5rem;">
+                                    <i class="fas fa-plus"></i> Add Variable
+                                </button>
+                                <div><small style="color: var(--secondary-color); font-size: 0.85rem;">ProxySQL variables ignored when computing Configuration Diff</small></div>
                             </div>
                         </div>
                     </div>
@@ -426,7 +443,7 @@
                                 <i class="fas fa-server"></i>
                                 Servers Configuration
                             </h4>
-                            <button type="button" class="btn btn-primary" onclick="addServer()">
+                            <button type="button" class="btn btn-primary" onclick="addServer('', null, true)">
                                 <i class="fas fa-plus"></i> Add Server
                             </button>
                         </div>
@@ -454,7 +471,12 @@
                                 <label for="auth_admin_password">
                                     <i class="fas fa-lock"></i> Admin Password
                                 </label>
-                                <input type="password" id="auth_admin_password" name="auth_admin_password" class="form-control" placeholder="********" />
+                                <div class="input-group">
+                                    <input type="password" id="auth_admin_password" name="auth_admin_password" class="form-control" placeholder="********" />
+                                    <button type="button" class="btn btn-outline-secondary" onclick="togglePasswordVisibility('auth_admin_password', this)" aria-label="Toggle password visibility" title="Show/hide password">
+                                        <i class="fas fa-eye"></i>
+                                    </button>
+                                </div>
                             </div>
 
                             <div class="form-group">
@@ -468,7 +490,12 @@
                                 <label for="auth_readonly_password">
                                     <i class="fas fa-lock"></i> Read-Only Password
                                 </label>
-                                <input type="password" id="auth_readonly_password" name="auth_readonly_password" class="form-control" placeholder="********" />
+                                <div class="input-group">
+                                    <input type="password" id="auth_readonly_password" name="auth_readonly_password" class="form-control" placeholder="********" />
+                                    <button type="button" class="btn btn-outline-secondary" onclick="togglePasswordVisibility('auth_readonly_password', this)" aria-label="Toggle password visibility" title="Show/hide password">
+                                        <i class="fas fa-eye"></i>
+                                    </button>
+                                </div>
                             </div>
 
                             <h5 style="margin-top: 1.5rem;"><i class="fas fa-id-badge"></i> Okta SSO (OIDC)</h5>
@@ -499,7 +526,12 @@
                                 <label for="auth_okta_client_secret">
                                     <i class="fas fa-lock"></i> Client Secret
                                 </label>
-                                <input type="password" id="auth_okta_client_secret" name="auth_okta_client_secret" class="form-control" placeholder="unchanged if left blank" autocomplete="new-password" />
+                                <div class="input-group">
+                                    <input type="password" id="auth_okta_client_secret" name="auth_okta_client_secret" class="form-control" placeholder="unchanged if left blank" autocomplete="new-password" />
+                                    <button type="button" class="btn btn-outline-secondary" onclick="togglePasswordVisibility('auth_okta_client_secret', this)" aria-label="Toggle client secret visibility" title="Show/hide secret">
+                                        <i class="fas fa-eye"></i>
+                                    </button>
+                                </div>
                             </div>
 
                             <div class="form-group">
@@ -611,7 +643,7 @@
                 <form action="/settings/save/" method="post">
                     <input type="hidden" name="_csrf_token" value="{{ session.get('csrf_token', '') }}">
                     <div class="mb-4">
-                        <label for="settings" class="form-label">
+                        <label for="settings-raw" class="form-label">
                             <i class="fas fa-edit me-2"></i>YAML Configuration
                         </label>
                         <textarea spellcheck="false" class="form-control" name="settings" id="settings-raw">{{ config_file_content }}</textarea>
@@ -635,7 +667,7 @@
 </main>
 
 <!-- Import Modal -->
-<div id="importModal" role="dialog" aria-modal="true" aria-labelledby="importModalTitle" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.5); z-index: 2000; align-items: center; justify-content: center;">
+<div id="importModal" role="dialog" aria-modal="true" aria-labelledby="importModalTitle" onclick="if (event.target === this) closeImportModal()" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.5); z-index: 2000; align-items: center; justify-content: center;">
     <div style="background: white; border-radius: var(--border-radius); padding: 2rem; max-width: 800px; width: 90%; max-height: 80vh; overflow: auto;">
         <h3 id="importModalTitle" style="margin-top: 0;">
             <i class="fas fa-file-import"></i> Import Configuration

@@ -36,10 +36,11 @@
         max-width: 600px;
         overflow: hidden;
         text-overflow: ellipsis;
+        cursor: pointer;
     }
 
     .sql-cell.expanded {
-        white-space: normal;
+        white-space: pre-wrap;
         word-break: break-word;
     }
 
@@ -85,7 +86,7 @@
                     <th style="width: 180px;">Timestamp</th>
                     <th style="width: 80px;">User</th>
                     <th>SQL Query</th>
-                    <th style="width: 80px;">Actions</th>
+                    <th style="width: 110px;">Actions</th>
                 </tr>
             </thead>
             <tbody>
@@ -94,10 +95,13 @@
                     <td>{{ loop.index }}</td>
                     <td class="timestamp-cell">{{ entry.timestamp[:19].replace('T', ' ') }}</td>
                     <td>{{ entry.user }}</td>
-                    <td class="sql-cell" title="{{ entry.sql }}">{{ entry.sql }}</td>
-                    <td>
+                    <td class="sql-cell" title="Click to expand/collapse" onclick="this.classList.toggle('expanded')">{{ entry.sql }}</td>
+                    <td class="text-nowrap">
                         <button class="btn btn-outline-secondary btn-sm copy-btn" onclick="copySQL(this)" data-sql="{{ entry.sql|e }}" title="Copy to clipboard" aria-label="Copy SQL to clipboard">
                             <i class="fas fa-copy"></i>
+                        </button>
+                        <button class="btn btn-outline-primary btn-sm copy-btn ms-1" onclick="openInEditor(this)" data-sql="{{ entry.sql|e }}" title="Open in SQL Editor" aria-label="Open SQL in editor">
+                            <i class="fas fa-code"></i>
                         </button>
                     </td>
                 </tr>
@@ -118,6 +122,12 @@
 // on plain-HTTP origins where navigator.clipboard is unavailable.
 function copySQL(btn) {
     copyWithFeedback(btn, btn.getAttribute('data-sql') || '');
+}
+
+function openInEditor(btn) {
+    const sql = btn.getAttribute('data-sql') || '';
+    const server = {{ server|tojson }};
+    window.location.href = '/' + encodeURIComponent(server) + '/main/global_variables/?sql=' + encodeURIComponent(sql);
 }
 
 function clearHistory(button) {

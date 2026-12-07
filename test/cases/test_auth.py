@@ -42,6 +42,19 @@ class TestAuth(unittest.TestCase):
         # Still on the login page
         self.assertIn("login", resp.url)
 
+    def test_non_ascii_credentials_do_not_500(self):
+        """Regression: hmac.compare_digest(str, str) raises TypeError on non-ASCII
+        strings, so typing e.g. 'pässword' into the login form crashed with 500."""
+        s = requests.Session()
+        resp = s.post(
+            f"{BASE_URL}/login",
+            data={"username": "admín", "password": "pässword"},
+            allow_redirects=True,
+            timeout=10,
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("Invalid credentials", resp.text)
+
     def test_correct_credentials_redirect_away_from_login(self):
         s = ProxyWebSession()
         resp = s.login()
@@ -93,7 +106,7 @@ class TestReadOnlyUser(unittest.TestCase):
                 "server": SERVER, "database": DATABASE,
                 "table": "global_variables",
                 "columnNames": ["variable_name", "variable_value"],
-                "data": ["test_var", "test_val"],
+                "data": {"variable_name": "test_var", "variable_value": "test_val"},
             },
             headers={"Content-Type": "application/json", "X-CSRF-Token": s.csrf_token},
             timeout=10,
@@ -125,9 +138,9 @@ class TestReadOnlyUser(unittest.TestCase):
             json={
                 "server": SERVER, "database": DATABASE,
                 "table": "global_variables",
-                "pkValues": ["mysql-threads"],
+                "pkValues": {"variable_name": "mysql-threads"},
                 "columnNames": ["variable_name", "variable_value"],
-                "data": ["mysql-threads", "99"],
+                "data": {"variable_value": "99"},
             },
             headers={"Content-Type": "application/json", "X-CSRF-Token": s.csrf_token},
             timeout=10,
@@ -147,7 +160,7 @@ class TestReadOnlyUser(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
 
     def test_readonly_cannot_execute_proxysql_command(self):
-        """LOAD/SAVE commands are blocked for readonly user."""
+        """LOAD/SAVE commands are blocked with 403 for readonly user."""
         s = self._ro_session()
         s.get(f"/{SERVER}/{DATABASE}/global_variables/")
         resp = s.session.post(
@@ -155,8 +168,10 @@ class TestReadOnlyUser(unittest.TestCase):
             data={"sql": "LOAD MYSQL USERS TO RUNTIME", "_csrf_token": s.csrf_token},
             timeout=10,
         )
+        self.assertEqual(resp.status_code, 403)
         data = resp.json()
         self.assertFalse(data.get("success"))
+        self.assertIn("read-only", str(data.get("error", "")).lower())
 
     def test_readonly_sees_sql_editor(self):
         """SQL editor card is present for readonly user despite read_only=True."""
@@ -442,14 +457,15 @@ class TestDefaultServerFallback(unittest.TestCase):
         s2.login()
         s2.get("/settings/edit/")
 
-        # Now call execute_proxysql_command — it must not crash
+        # Now call execute_proxysql_command with a valid command — it must succeed
         resp = s2.post_form(
             "/api/execute_proxysql_command",
-            {"sql": "SELECT CONFIG VERSION INTO MEMORY"},
+            {"sql": "LOAD MYSQL QUERY RULES TO RUNTIME"},
         )
-        # We expect success OR a known non-crash error (e.g. read-only), not a 500
-        self.assertNotEqual(resp.status_code, 500,
-                            f"execute_proxysql_command returned 500 (crash): {resp.text[:300]!r}")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body.get("success"),
+                        f"execute_proxysql_command failed without session server: {body.get('error')}")
 
 if __name__ == "__main__":
     unittest.main()

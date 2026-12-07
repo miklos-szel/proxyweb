@@ -187,6 +187,16 @@
 
 <main class="container login-container">
     <div class="login-card fade-in">
+        {% with flashed = get_flashed_messages(with_categories=true) %}
+            {% if flashed %}
+                {% for category, msg in flashed %}
+                <div class="alert alert-{{ 'danger' if category == 'error' else category }} mb-3" role="alert">
+                    <i class="fas fa-info-circle me-2"></i>{{ msg }}
+                </div>
+                {% endfor %}
+            {% endif %}
+        {% endwith %}
+
         {% if message %}
         <div class="alert alert-danger" role="alert">
             <i class="fas fa-exclamation-circle me-2"></i>

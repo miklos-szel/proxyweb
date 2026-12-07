@@ -162,7 +162,6 @@ body {
     font-weight: 600;
     padding: 0.5rem 1rem;
     transition: all 0.2s ease;
-    border: none;
 }
 
 .btn:hover {
@@ -171,6 +170,7 @@ body {
 }
 
 .btn-primary {
+    border: none;
     background: linear-gradient(135deg, var(--primary-color) 0%, var(--primary-light) 100%);
     box-shadow: 0 4px 6px -1px rgba(71, 85, 105, 0.3);
 }
@@ -250,7 +250,7 @@ body {
 }
 
 .table tbody tr {
-    transition: background-color 0.2s ease;
+    transition: background-color 0.15s ease;
 }
 
 .table tbody tr:hover {
@@ -338,12 +338,64 @@ body {
 }
 
 .badge {
-    padding: 0.625rem 1rem;
+    padding: 0.35em 0.65em;
     border-radius: calc(var(--border-radius) - 2px);
     font-weight: 600;
-    font-size: 0.875rem;
+    font-size: 0.78rem;
+    letter-spacing: 0.25px;
+}
+
+.digest-toggle.badge {
+    padding: 0.2em 0.5em;
+    font-size: 0.75rem;
+    text-transform: none;
+    text-decoration: none;
+    vertical-align: middle;
+}
+
+.null-value {
+    color: #94a3b8;
+    font-style: italic;
+    font-size: 0.82rem;
+    background-color: #f1f5f9;
+    padding: 0.1rem 0.4rem;
+    border-radius: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.navbar-readonly-badge {
+    background-color: #fef3c7;
+    color: #92400e;
+    border: 1px solid #fcd34d;
+    font-size: 0.72rem;
+    padding: 0.2rem 0.5rem;
+    border-radius: 999px;
+    font-weight: 600;
     text-transform: uppercase;
-    letter-spacing: 0.5px;
+    letter-spacing: 0.4px;
+}
+
+.dropdown-table-filter-wrap {
+    padding: 0.25rem 0.5rem 0.5rem;
+    position: sticky;
+    top: 0;
+    background: white;
+    z-index: 2;
+    border-bottom: 1px solid #e2e8f0;
+    margin-bottom: 0.25rem;
+}
+
+.dropdown-table-filter {
+    width: 100%;
+    font-size: 0.85rem;
+    padding: 0.25rem 0.5rem;
+    border: 1px solid #cbd5e1;
+    border-radius: 4px;
+}
+
+.dropdown-table-filter:focus {
+    outline: none;
+    border-color: var(--primary-color);
 }
 
 pre {
@@ -529,10 +581,10 @@ pre {
     position: relative !important;
 }
 
-/* Enhanced row hover state */
-.table tbody tr:hover {
-    background-color: #f8fafc;
-    transition: background-color 0.15s ease;
+.table-scroll-wrapper {
+    width: 100%;
+    overflow-x: auto;
+    position: relative;
 }
 
 /* Keep action buttons visible while editing */
@@ -619,9 +671,15 @@ pre {
         border-radius: var(--border-radius);
     }
 
-    .btn {
+    .btn:not(.btn-icon):not(.btn-sm):not(.btn-close) {
         width: 100%;
         margin-bottom: 0.75rem;
+    }
+
+    .btn-group .btn,
+    .action-buttons .btn {
+        width: auto;
+        margin-bottom: 0;
     }
 
     /* Stack DataTables controls on mobile */

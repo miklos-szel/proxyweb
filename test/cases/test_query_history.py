@@ -319,34 +319,36 @@ class TestQueryHistory(unittest.TestCase):
 
     def test_clear_query_history_malformed_json(self):
         """Sending an empty or malformed JSON body to clear_query_history
-        should not cause a 500.  The endpoint uses get_json(silent=True)
-        and falls back to the session server, so these return 200 when a
-        valid server is in the session."""
+        must fall back to the session server and return 200 JSON, never 500."""
+        s = ProxyWebSession()
+        s.login()
+        s.get(f"/{self.S1}/{DATABASE}/global_variables/")
+
         # Empty body with JSON content type — falls back to session server
-        resp = self.pw.session.post(
+        resp = s.session.post(
             f"{BASE_URL}/api/clear_query_history",
             data="",
             headers={
                 "Content-Type": "application/json",
-                "X-CSRF-Token": self.pw.csrf_token,
+                "X-CSRF-Token": s.csrf_token,
             },
             timeout=10,
         )
-        self.assertNotEqual(resp.status_code, 500,
-                            "Empty body should not cause a 500")
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.json().get("success"))
 
         # Malformed JSON — also falls back to session server
-        resp = self.pw.session.post(
+        resp = s.session.post(
             f"{BASE_URL}/api/clear_query_history",
             data="{bad json",
             headers={
                 "Content-Type": "application/json",
-                "X-CSRF-Token": self.pw.csrf_token,
+                "X-CSRF-Token": s.csrf_token,
             },
             timeout=10,
         )
-        self.assertNotEqual(resp.status_code, 500,
-                            "Malformed JSON should not cause a 500")
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.json().get("success"))
 
 class TestQueryHistoryConcurrentAppend(unittest.TestCase):
     """Concurrent SQL submissions must all land in the history file.
