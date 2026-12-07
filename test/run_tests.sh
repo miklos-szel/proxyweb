@@ -72,6 +72,9 @@ trap on_exit EXIT
 # Stack + dependencies
 # ---------------------------------------------------------------------------
 
+echo "==> Cleaning up any previous stack..."
+docker compose down --volumes --remove-orphans
+
 echo "==> Building and starting stack (this may take a few minutes on first run)..."
 docker compose up -d --build --wait
 
