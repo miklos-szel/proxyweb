@@ -34,9 +34,10 @@ Tagged releases live at <https://github.com/miklos-szel/proxyweb/releases>.
 - **Config diff & navigation usability:** Added full PostgreSQL (`pgsql_*`),
   hostgroup, and `restapi_routes` module mappings, one-click inline **Skip
   Variable** buttons, a **Copy SQL** button in the command confirmation modal,
-  an "All configuration layers are in sync" state, navbar dropdown table
-  filters, a Read-Only indicator, logged-in user label, and route preservation
-  when switching servers.
+  an "All configuration layers are in sync" state, optional navbar dropdown table
+  filters (`global.filter_tables`, off by default), `global.prod_warning`
+  enabled by default, a Read-Only indicator, logged-in user label, and route
+  preservation when switching servers.
 - **Query history enhancements:** Clicking a SQL cell expands/collapses full
   query text, an **Open in SQL Editor** button loads the query directly into
   the editor, and Okta SSO queries now record the user's SSO identity.

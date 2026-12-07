@@ -1,6 +1,8 @@
 global:
   default_server: proxysql
   read_only: false
+  prod_warning: true
+  filter_tables: false
   hide_tables:
   - mysql_collations
   config_diff_skip_variable:

@@ -406,10 +406,18 @@
 
                             <div class="form-group">
                                 <div class="checkbox-group">
-                                    <input type="checkbox" id="global_prod_warning" name="global_prod_warning" />
+                                    <input type="checkbox" id="global_prod_warning" name="global_prod_warning" checked />
                                     <label for="global_prod_warning">Highlight Prod Servers (red header border)</label>
                                 </div>
                                 <small style="color: var(--secondary-color); font-size: 0.85rem;">Draw a red border around the page header when the selected server's name contains "prod"</small>
+                            </div>
+
+                            <div class="form-group">
+                                <div class="checkbox-group">
+                                    <input type="checkbox" id="global_filter_tables" name="global_filter_tables" />
+                                    <label for="global_filter_tables">Filter Tables in Navigation Dropdowns</label>
+                                </div>
+                                <small style="color: var(--secondary-color); font-size: 0.85rem;">Show a search box inside database dropdown menus to filter tables by name</small>
                             </div>
 
                             <div class="form-group">

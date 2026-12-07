@@ -121,43 +121,49 @@ class TestProdWarningHeaderBorder(unittest.TestCase):
                          f"settings/save returned {resp.status_code}; body: {resp.text!r}")
 
     def test_prod_warning_header_border(self):
-        # (a) Baseline: stock test config has prod_warning off, so a normal
-        #     page render must not carry the prod-warning class.
-        resp = self.s.get(f"/{SERVER}/{DATABASE}/global_variables/")
-        self.assertEqual(resp.status_code, 200)
-        self.assertNotIn("prod-warning", resp.text,
-                         "prod-warning class present with the flag off")
-
-        # (b) Enable the flag and add a prod-named server that reuses the
-        #     working proxysql_mysql DSN so its pages actually render.
-        cfg = yaml.safe_load(self._original_yaml)
-        cfg["global"]["prod_warning"] = True
-        cfg["servers"]["proxysql_prod"] = {
-            "dsn": copy.deepcopy(cfg["servers"][SERVER]["dsn"]),
-        }
-        self._save_config(cfg)
-
-        # (c) Under the prod-named server, the class must appear.
-        resp = self.s.get("/proxysql_prod/main/global_variables/")
-        self.assertEqual(resp.status_code, 200)
-        self.assertIn("prod-warning", resp.text,
-                      "prod-warning class missing on a prod server with the flag on")
-
-        # (d) Under the non-prod server, the class must be absent even with the
-        #     flag on — the server name gates it.
+        # (a) Baseline: under a non-prod server, the class must be absent even
+        #     with prod_warning enabled by default — the server name gates it.
         resp = self.s.get(f"/{SERVER}/{DATABASE}/global_variables/")
         self.assertEqual(resp.status_code, 200)
         self.assertNotIn("prod-warning", resp.text,
                          "prod-warning class present on a non-prod server")
 
-        # (e) Turn the flag back off (server stays named proxysql_prod): the
-        #     class must disappear again.
+        # (b) Add a prod-named server without setting global.prod_warning in
+        #     config: prod_warning defaults to True, so the class must appear.
+        cfg = yaml.safe_load(self._original_yaml)
+        cfg["global"].pop("prod_warning", None)
+        cfg["servers"]["proxysql_prod"] = {
+            "dsn": copy.deepcopy(cfg["servers"][SERVER]["dsn"]),
+        }
+        self._save_config(cfg)
+
+        resp = self.s.get("/proxysql_prod/main/global_variables/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("prod-warning", resp.text,
+                      "prod-warning class missing on a prod server with default (on) flag")
+
+        # (c) Turn the flag off explicitly (server stays named proxysql_prod):
+        #     the class must disappear.
         cfg["global"]["prod_warning"] = False
         self._save_config(cfg)
         resp = self.s.get("/proxysql_prod/main/global_variables/")
         self.assertEqual(resp.status_code, 200)
         self.assertNotIn("prod-warning", resp.text,
                          "prod-warning class present after disabling the flag")
+
+        # (d) Turn the flag back on explicitly: the class must reappear on the
+        #     prod server and remain absent on the non-prod server.
+        cfg["global"]["prod_warning"] = True
+        self._save_config(cfg)
+        resp = self.s.get("/proxysql_prod/main/global_variables/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("prod-warning", resp.text,
+                      "prod-warning class missing on a prod server with the flag on")
+
+        resp = self.s.get(f"/{SERVER}/{DATABASE}/global_variables/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotIn("prod-warning", resp.text,
+                         "prod-warning class present on a non-prod server")
 
 
 

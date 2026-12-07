@@ -65,7 +65,7 @@
                         Disk
                     </a>
                     <ul class="dropdown-menu" aria-labelledby="navbarDisk">
-                        {% if nav_dblist['disk']|length > 8 %}
+                        {% if filter_tables_enabled %}
                         <li class="dropdown-table-filter-wrap">
                             <input type="text" class="dropdown-table-filter" placeholder="Filter tables..." aria-label="Filter Disk tables" onclick="event.stopPropagation()" oninput="filterDropdownTables(this)">
                         </li>
@@ -96,7 +96,7 @@
                         Memory
                     </a>
                     <ul class="dropdown-menu" aria-labelledby="navbarMemory">
-                        {% if nav_dblist['main']|length > 8 %}
+                        {% if filter_tables_enabled %}
                         <li class="dropdown-table-filter-wrap">
                             <input type="text" class="dropdown-table-filter" placeholder="Filter tables..." aria-label="Filter Memory tables" onclick="event.stopPropagation()" oninput="filterDropdownTables(this)">
                         </li>
@@ -136,7 +136,7 @@
                         Runtime
                     </a>
                     <ul class="dropdown-menu" aria-labelledby="navbarRuntime">
-                        {% if runtime_tables|length > 8 %}
+                        {% if filter_tables_enabled %}
                         <li class="dropdown-table-filter-wrap">
                             <input type="text" class="dropdown-table-filter" placeholder="Filter tables..." aria-label="Filter Runtime tables" onclick="event.stopPropagation()" oninput="filterDropdownTables(this)">
                         </li>
@@ -169,7 +169,7 @@
                             {{ key }}
                         </a>
                         <ul class="dropdown-menu" aria-labelledby="navbar{{ loop.index }}">
-                            {% if value|length > 8 %}
+                            {% if filter_tables_enabled %}
                             <li class="dropdown-table-filter-wrap">
                                 <input type="text" class="dropdown-table-filter" placeholder="Filter tables..." aria-label="Filter {{ key }} tables" onclick="event.stopPropagation()" oninput="filterDropdownTables(this)">
                             </li>

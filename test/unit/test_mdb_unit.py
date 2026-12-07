@@ -111,6 +111,14 @@ class TestFormDataToYaml(unittest.TestCase):
         cfg = yaml.safe_load(mdb.form_data_to_yaml(form))
         self.assertEqual(cfg["global"]["hide_tables"], ["first_tbl", "second_tbl"])
 
+    def test_filter_tables_defaults_false_and_persists_true(self):
+        cfg_off = yaml.safe_load(mdb.form_data_to_yaml(self._base_form()))
+        self.assertIs(cfg_off["global"]["filter_tables"], False)
+        form_on = self._base_form()
+        form_on["global_filter_tables"] = "on"
+        cfg_on = yaml.safe_load(mdb.form_data_to_yaml(form_on))
+        self.assertIs(cfg_on["global"]["filter_tables"], True)
+
 
 class TestGetReadOnlyOptionalGlobal(unittest.TestCase):
     """get_read_only defaults to False when global.read_only is omitted."""

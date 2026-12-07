@@ -76,10 +76,16 @@ def _get_request_config():
 @app.context_processor
 def inject_prod_warning():
     try:
-        enabled = bool(_get_request_config().get('global', {}).get('prod_warning', False))
+        global_cfg = _get_request_config().get('global') or {}
+        prod_warning = bool(global_cfg.get('prod_warning', True))
+        filter_tables = bool(global_cfg.get('filter_tables', False))
     except Exception:
-        enabled = False
-    return {'prod_warning_enabled': enabled}
+        prod_warning = True
+        filter_tables = False
+    return {
+        'prod_warning_enabled': prod_warning,
+        'filter_tables_enabled': filter_tables,
+    }
 
 
 @app.context_processor

@@ -498,6 +498,32 @@ class TestProdWarningCheckboxSaved(unittest.TestCase):
         self.assertIs(cfg["global"]["prod_warning"], False,
                       "omitted global prod_warning did not persist as boolean false")
 
+    def test_filter_tables_defaults_off_and_toggles_navbar_input(self):
+        """Filter tables defaults to off (no filter input in navbar) and appears when enabled."""
+        # Baseline: default config omits filter_tables -> no filter input in navbar
+        page = self.s.get(f"/{SERVER}/main/mysql_servers/")
+        self.assertEqual(page.status_code, 200)
+        self.assertNotIn('class="dropdown-table-filter"', page.text)
+
+        # Enable via Settings UI checkbox
+        form_data = self._base_form()
+        form_data["global_filter_tables"] = "on"
+        self._ui_save(form_data)
+        cfg = yaml.safe_load(self.s.get("/settings/export/").json()["yaml"])
+        self.assertIs(cfg["global"]["filter_tables"], True)
+
+        page_on = self.s.get(f"/{SERVER}/main/mysql_servers/")
+        self.assertEqual(page_on.status_code, 200)
+        self.assertIn('class="dropdown-table-filter"', page_on.text)
+
+        # Disable again (omitted checkbox -> false)
+        self._ui_save(self._base_form())
+        cfg_off = yaml.safe_load(self.s.get("/settings/export/").json()["yaml"])
+        self.assertIs(cfg_off["global"]["filter_tables"], False)
+
+        page_off = self.s.get(f"/{SERVER}/main/mysql_servers/")
+        self.assertNotIn('class="dropdown-table-filter"', page_off.text)
+
 
 class TestYamlValueEscaping(unittest.TestCase):
     """

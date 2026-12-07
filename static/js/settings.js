@@ -137,7 +137,8 @@ function populateForm(config) {
     // Global section — clear first so stale values don't persist on reset
     document.getElementById('global_default_server').value = '';
     document.getElementById('global_read_only').checked = false;
-    document.getElementById('global_prod_warning').checked = false;
+    document.getElementById('global_prod_warning').checked = true;
+    document.getElementById('global_filter_tables').checked = false;
     document.getElementById('global_hide_tables_container').innerHTML = '';
     const skipVarsContainer = document.getElementById('global_skip_variables_container');
     if (skipVarsContainer) skipVarsContainer.innerHTML = '';
@@ -156,7 +157,11 @@ function populateForm(config) {
         }
 
         if (typeof global.prod_warning !== 'undefined') {
-            document.getElementById('global_prod_warning').checked = global.prod_warning;
+            document.getElementById('global_prod_warning').checked = Boolean(global.prod_warning);
+        }
+
+        if (typeof global.filter_tables !== 'undefined') {
+            document.getElementById('global_filter_tables').checked = Boolean(global.filter_tables);
         }
 
         if (global.hide_tables && Array.isArray(global.hide_tables)) {
