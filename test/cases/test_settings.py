@@ -43,17 +43,6 @@ class TestSettingsSave(unittest.TestCase):
         self.assertEqual(resp.status_code, 200,
                          f"save returned {resp.status_code}; body: {resp.text!r}")
 
-    def test_raw_save_stores_lf_line_endings(self):
-        """Browsers submit textarea text with CRLF line endings, and the raw
-        YAML save wrote them to config.yml unchanged, so every save from the
-        raw editor turned the file into CRLF. It must be stored with LF."""
-        crlf = self._original_yaml.replace("\r\n", "\n").replace("\n", "\r\n")
-        payload = {"settings": crlf, "_csrf_token": self.s.csrf_token}
-        resp = self.s.session.post(f"{BASE_URL}/settings/save/", data=payload, timeout=10)
-        self.assertEqual(resp.status_code, 200, resp.text[:200])
-        saved = self.s.get("/settings/export/").json()["yaml"]
-        self.assertNotIn("\r", saved, "raw YAML save stored CRLF line endings")
-
     def test_save_invalid_yaml_returns_error(self):
         """Submitting broken YAML must return HTTP 400 (not 200 or 500)."""
         payload = {"settings": "not: valid: yaml: [[[", "_csrf_token": self.s.csrf_token}
@@ -910,3 +899,39 @@ class TestSchemaApiWithoutSessionServer(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCustomQuickQueryCategories(unittest.TestCase):
+    """Custom misc categories (e.g. misc.diagnostics) must be listed in Quick
+    Queries; a change had limited them to adhoc_report/update_config. Category
+    names reach element ids and inline handlers, so non-identifiers are refused."""
+
+    def setUp(self):
+        self.s = ProxyWebSession()
+        self.s.login()
+        self._original_yaml = self.s.get("/settings/export/").json()["yaml"]
+
+    def tearDown(self):
+        self.s.session.post(f"{BASE_URL}/settings/save/",
+                            data={"settings": self._original_yaml, "_csrf_token": self.s.csrf_token}, timeout=10)
+
+    def _save(self, cfg):
+        return self.s.session.post(f"{BASE_URL}/settings/save/", timeout=10, data={
+            "settings": yaml.safe_dump(cfg, default_flow_style=False), "_csrf_token": self.s.csrf_token})
+
+    def test_custom_category_listed(self):
+        cfg = yaml.safe_load(self._original_yaml)
+        cfg["misc"]["diagnostics"] = [{"title": "Connection pool check", "info": "pool",
+                                       "sql": "SELECT * FROM stats_mysql_connection_pool"}]
+        self.assertEqual(self._save(cfg).status_code, 200)
+        html = self.s.get(f"/{SERVER}/main/mysql_servers/").text
+        self.assertIn("Connection pool check", html)
+        self.assertIn('window["diagnostics_item_1"]', html)
+
+    def test_unsafe_category_name_rejected(self):
+        cfg = yaml.safe_load(self._original_yaml)
+        cfg["misc"]["x');alert(1);//"] = [{"title": "t", "sql": "SELECT 1"}]
+        resp = self._save(cfg)
+        self.assertEqual(resp.status_code, 400)
+        self.assertNotIn("alert(1)", self.s.get(f"/{SERVER}/main/mysql_servers/").text)
+

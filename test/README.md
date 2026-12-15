@@ -83,6 +83,25 @@ columns, masked settings, themes, mobile overflow and configuration
 comparisons. It also runs axe on six screens.
 Manual keyboard and screen reader checks are still useful.
 
+## Walkthrough
+
+`test/walkthrough.py` walks through a whole session the way a user would:
+sign in, browse and search a table, hide and reset columns, edit a row, run
+and review SQL, LOAD to runtime, compare layers, switch to the PostgreSQL
+server, settings in the dark theme, query history and sign out. It asserts
+every step and saves one screenshot per step to `test/log/walkthrough/` (CI
+uploads them as the `walkthrough-screenshots` artifact). Skim them: they
+catch problems no assertion looks for, which is how the navbar overflow, the
+unreadable dark headers and the stale breadcrumb were found.
+
+```bash
+python test/walkthrough.py                        # with the test stack running
+python test/walkthrough.py --video demo.mp4       # narrated recording (needs ffmpeg)
+```
+
+It edits mysql3's comment and resets `proxysql_mysql`'s query history, and
+restores or reseeds both. Never point it at a live instance.
+
 ## Makefile targets
 
 | Target          | Description                                              |

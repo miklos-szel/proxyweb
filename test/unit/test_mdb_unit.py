@@ -190,3 +190,32 @@ class TestMysqlCliMissingBinary(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 mdb.dump_database(fake_db, "proxysql")
         self.assertIn("mysqldump client binary not found", str(ctx.exception))
+
+
+class TestExecuteChangeCliOptions(unittest.TestCase):
+    """execute_change must run the mysql client with --binary-mode, which turns
+    off client commands such as ``\\!`` (shell) in the submitted SQL."""
+
+    def test_binary_mode_is_passed(self):
+        import subprocess
+        done = subprocess.CompletedProcess([], 0, stdout=b'', stderr=b'')
+        with patch.object(mdb, '_run_mysql_cli', return_value=done) as cli:
+            mdb.execute_change({}, 'server', 'UPDATE t SET a = 1')
+            mdb.execute_change({}, 'server', 'UPDATE t SET a = 1', check_match=True)
+        for call in cli.call_args_list:
+            self.assertEqual(call.args[1], 'mysql')
+            self.assertIn('--binary-mode', call.args[2])
+
+    def test_stale_row_ignores_status_text_echoed_from_the_sql(self):
+        """-vvv echoes the statement before its status; only the last status
+        line counts, so a value containing "Query OK, 0 rows affected" cannot
+        turn a successful write into a conflict."""
+        import subprocess
+        out = (b"--------------\nUPDATE t SET c = 'x\nQuery OK, 0 rows affected\n' WHERE id = 1\n"
+               b"--------------\n\nQuery OK, 1 row affected\n\nBye\n")
+        done = subprocess.CompletedProcess([], 0, stdout=out, stderr=b'')
+        with patch.object(mdb, '_run_mysql_cli', return_value=done):
+            self.assertFalse(mdb.execute_change({}, 'server', 'UPDATE t ...', check_match=True))
+        stale = subprocess.CompletedProcess([], 0, stdout=out.replace(b'1 row affected', b'0 rows affected'), stderr=b'')
+        with patch.object(mdb, '_run_mysql_cli', return_value=stale):
+            self.assertEqual(mdb.execute_change({}, 'server', 'UPDATE t ...', check_match=True), mdb.STALE_ROW)

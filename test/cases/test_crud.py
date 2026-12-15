@@ -98,6 +98,9 @@ class TestMySQLServers(unittest.TestCase):
         self.assertEqual(str(row["port"]), str(self.TEST_PORT))
 
     def test_stale_browser_edits_are_rejected(self):
+        """Stale-row regression: with matchOriginal, an update or delete based on
+        a row snapshot that another write has since changed must return HTTP 409
+        and leave the saved row as the intervening write left it."""
         self.assertTrue(self._insert()["success"])
         snapshot = self._fetch_row()
         body = {"server": self.SERVER, "database": self.DATABASE, "table": self.TABLE,

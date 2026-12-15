@@ -198,6 +198,145 @@ class TestFlaskRouteGuards(unittest.TestCase):
     def test_select_into_outfile_is_not_read_only(self):
         self.assertFalse(proxyweb_app._is_read_only_sql("SELECT CONFIG INTO OUTFILE 'file'"))
         self.assertFalse(proxyweb_app._is_read_only_sql("SELECT 1 INTO DUMPFILE '/tmp/x'"))
+        self.assertFalse(proxyweb_app._is_read_only_sql("SELECT 'it''s' INTO OUTFILE '/tmp/y'"))
+        # The words inside literals, quoted identifiers or comments are not a clause.
+        for sql in ("SELECT 'into outfile' AS x", 'SELECT "a INTO DUMPFILE b"',
+                    "SELECT `into outfile` FROM t", "SELECT 1 /* into outfile */"):
+            with self.subTest(sql=sql):
+                self.assertTrue(proxyweb_app._is_read_only_sql(sql))
+
+    def _admin_session(self, cfg=None):
+        cfg = cfg or proxyweb_app.mdb.get_config()
+        with self.client.session_transaction() as sess:
+            sess.update(logged_in=True, role='admin', issued=proxyweb_app.time.time(),
+                        version=proxyweb_app.security.auth_version(cfg), csrf_token='t')
+
+    def test_sqlite_quoting_in_read_only_gate(self):
+        """ProxySQL's admin is SQLite: a backslash does not escape a quote. With
+        MySQL rules '\\' looked like an unfinished literal, hiding a second
+        statement or an export clause from the read-only gate."""
+        for sql in ("SELECT '\\'; DELETE FROM mysql_servers; -- '",
+                    "SELECT '\\' INTO OUTFILE '/tmp/pwn' -- '"):
+            with self.subTest(sql=sql):
+                self.assertFalse(proxyweb_app._is_read_only_sql(sql))
+        self.assertTrue(proxyweb_app._is_read_only_sql("SELECT 'C:\\dir\\' AS path"))
+
+    def test_sql_preview_reports_load_save(self):
+        """The production typed-name guard depends on this: LOAD/SAVE must be
+        found after comments and after a literal ending in a backslash."""
+        self._admin_session()
+        for sql, expected in (("LOAD MYSQL SERVERS TO RUNTIME", True),
+                              ("/* fix */ SAVE MYSQL USERS TO DISK", True),
+                              ("UPDATE mysql_query_rules SET match_pattern = '^/foo\\'; "
+                               "LOAD MYSQL QUERY RULES TO RUNTIME", True),
+                              ("UPDATE t SET c = '; LOAD x'", False)):
+            with self.subTest(sql=sql):
+                body = self.client.post('/api/sql_preview', data={'sql': sql, '_csrf_token': 't'}).get_json()
+                self.assertIs(body['load_save'], expected)
+
+    def test_misc_category_names_must_be_identifiers(self):
+        """misc category names end up in element ids and inline handlers; a
+        quote in one ran script on every table page."""
+        import yaml
+        from pathlib import Path
+        cfg = yaml.safe_load(Path('test/config/config.yml').read_text())
+        cfg['misc']['diagnostics'] = [{'title': 'Pool', 'sql': 'SELECT 1'}]
+        proxyweb_app.mdb.validate_config(yaml.safe_dump(cfg))
+        cfg['misc']["x');alert(1);//"] = [{'title': 't', 'sql': 'SELECT 1'}]
+        with self.assertRaises(proxyweb_app.mdb.ConfigValidationError):
+            proxyweb_app.mdb.validate_config(yaml.safe_dump(cfg))
+
+    def test_placeholder_signing_key_is_refused_outside_the_dev_server(self):
+        """The shipped placeholder key is public, so a session could be forged.
+        Gunicorn must refuse it; the dev server gets a random per-process key."""
+        from flask import Flask
+        placeholder = proxyweb_app.security.PLACEHOLDER_SECRET_KEY
+        with patch.dict(os.environ):
+            os.environ.pop('PROXYWEB_ALLOW_INSECURE_SECRET', None)
+            for value in (int(placeholder), placeholder):  # unquoted and quoted YAML
+                with self.subTest(value=value), self.assertLogs(level='WARNING'):
+                    with self.assertRaises(proxyweb_app.mdb.ConfigValidationError):
+                        proxyweb_app.security.install(Flask('t'), {'flask': {'SECRET_KEY': value}})
+            dev = Flask('dev')
+            with self.assertLogs(level='WARNING'):
+                proxyweb_app.security.install(dev, {'flask': {'SECRET_KEY': placeholder}}, dev_server=True)
+            self.assertNotEqual(dev.config['SECRET_KEY'], placeholder)
+        with patch.dict(os.environ, PROXYWEB_ALLOW_INSECURE_SECRET='1'), self.assertLogs(level='WARNING'):
+            opted = Flask('opt')
+            proxyweb_app.security.install(opted, {'flask': {'SECRET_KEY': placeholder}})
+        self.assertNotEqual(opted.config['SECRET_KEY'], placeholder)
+
+    def test_okta_session_uses_the_config_the_role_came_from(self):
+        """The callback mapped the role from one config read and stamped the
+        session from another, made after the token exchange: a settings change
+        in between left the new session valid under the new config."""
+        cfg = proxyweb_app.mdb.get_config()
+        cfg['auth']['okta'] = {'enabled': True, 'issuer': 'https://idp.example.com', 'client_id': 'c',
+                               'client_secret': 's', 'admin_group': 'admins'}
+        meta = {'issuer': 'https://idp.example.com', 'token_endpoint': 'https://idp.example.com/t'}
+        with self.client.session_transaction() as sess:
+            sess.update(oidc_state='st', oidc_nonce='n')
+        with patch.object(proxyweb_app, '_get_request_config', side_effect=lambda: __import__('copy').deepcopy(cfg)), \
+             patch.object(proxyweb_app, '_okta_redirect_uri', return_value='https://app/cb'), \
+             patch.object(proxyweb_app.oidc, 'get_provider_metadata', return_value=meta), \
+             patch.object(proxyweb_app.oidc, 'exchange_code', return_value={'id_token': 'x'}), \
+             patch.object(proxyweb_app.oidc, 'decode_id_token_claims', return_value={'groups': ['admins'], 'sub': 'u'}), \
+             patch.object(proxyweb_app.oidc, 'validate_claims'), \
+             patch.object(proxyweb_app.mdb, 'get_okta_config', wraps=proxyweb_app.mdb.get_okta_config) as okta, \
+             patch.object(proxyweb_app.security, 'sign_in') as sign_in:
+            self.client.get('/login/okta/callback?state=st&code=c')
+        sign_in.assert_called_once()
+        self.assertIs(sign_in.call_args.args[0], okta.call_args_list[0].args[0])
+
+    def test_settings_revision_matches_the_text_shown(self):
+        """The raw editor's revision must belong to the exact text it shows; it
+        was computed from a second read, which could already include another
+        worker's save, so saving would silently overwrite that save."""
+        import pathlib
+        import re as _re
+        import config_store
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / 'config.yml'
+            text = pathlib.Path('test/config/config.yml').read_text()
+            path.write_text(text)
+            real = pathlib.Path.read_text
+
+            def concurrent_save(p, *args, **kwargs):
+                data = real(p, *args, **kwargs)
+                return data + '# saved by another worker\n' if pathlib.Path(p) == path else data
+
+            with patch.object(proxyweb_app, 'config', str(path)):
+                self._admin_session(proxyweb_app.mdb.get_config(str(path)))
+                with patch.object(pathlib.Path, 'read_text', concurrent_save):
+                    html = self.client.get('/settings/edit/').get_data(as_text=True)
+        shown = _re.search(r'name="revision" value="([0-9a-f]*)"', html).group(1)
+        self.assertEqual(shown, config_store.revision(text, proxyweb_app.app.secret_key))
+
+    def test_table_page_sizes_respect_the_row_cap(self):
+        """DataTables offered 500-row pages even when PROXYWEB_RESULT_ROWS made
+        the server return fewer, so it asked for rows it never got."""
+        with patch.object(proxyweb_app.mdb, 'MAX_PAGE_ROWS', 50), proxyweb_app.app.test_request_context():
+            html = proxyweb_app.render_template('base.html')
+        self.assertIn('const pageCap = 50;', html)
+
+    def test_raw_save_writes_lf_line_endings(self):
+        """Browsers submit textarea text with CRLF line endings, and the raw
+        YAML save wrote them into config.yml unchanged. The file must be LF."""
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.yml'
+            path.write_text(Path('test/config/config.yml').read_text())
+            with patch.object(proxyweb_app, 'config', str(path)):
+                cfg = proxyweb_app.mdb.get_config(str(path))
+                with self.client.session_transaction() as sess:
+                    sess.update(logged_in=True, role='admin', issued=proxyweb_app.time.time(),
+                                version=proxyweb_app.security.auth_version(cfg), csrf_token='t')
+                crlf = path.read_text().replace('\n', '\r\n')
+                resp = self.client.post('/settings/save/', data={'settings': crlf, '_csrf_token': 't'})
+                self.assertEqual(resp.status_code, 200, resp.data[:300])
+            data = path.read_bytes()
+            self.assertNotIn(b'\r', data)
+            self.assertIn(b'\n', data)
 
     def test_masking_and_revision_guard(self):
         from pathlib import Path
@@ -236,3 +375,70 @@ class TestFlaskRouteGuards(unittest.TestCase):
             result = mdb.update_row({}, 'server', 'main', 't', {'id': '1', 'v': 'old'}, {'v': 'new'}, True)
             self.assertTrue(result['conflict'])
             self.assertIn(" = 'old'", cli.call_args.kwargs['input_sql'])
+
+
+class TestEntrypoint(unittest.TestCase):
+    """misc/entry.sh must never start Gunicorn with the public placeholder
+    signing key (quoted or not, writable config or not), and must record the
+    port it binds for the healthcheck."""
+
+    PLACEHOLDER = '12345678901234567890'
+
+    def run_entry(self, config_text, env=None, writable=True):
+        import pathlib
+        import stat
+        import subprocess
+        directory = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = directory / 'config.yml'
+        cfg.write_text(config_text)
+        if not writable:
+            cfg.chmod(stat.S_IRUSR)
+        envfile = directory / '.env'
+        envfile.write_text('WEBSERVER_PORT=5055\n')
+        script = pathlib.Path('misc/entry.sh').read_text()
+        script = script.replace('CONFIG="/app/config/config.yml"', f'CONFIG="{cfg}"')
+        lines = [l for l in script.splitlines() if '--threads' not in l]
+        script = '\n'.join('echo "KEY=${PROXYWEB_SECRET_KEY:-}"; exit 0' if l.startswith('exec gunicorn') else l
+                           for l in lines)
+        out = subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=20,
+                             env={'PATH': os.environ['PATH'], 'PROXYWEB_ENV_FILE': str(envfile), **(env or {})})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        key = [l[4:] for l in out.stdout.splitlines() if l.startswith('KEY=')][-1]
+        file_key = [l.split(':', 1)[1].strip().strip('"\'') for l in cfg.read_text().splitlines()
+                    if 'SECRET_KEY:' in l][0]
+        return key or file_key
+
+    def test_placeholder_never_in_effect(self):
+        for value in (self.PLACEHOLDER, f'"{self.PLACEHOLDER}"', f"'{self.PLACEHOLDER}'"):
+            for writable in (True, False):
+                with self.subTest(value=value, writable=writable):
+                    effective = self.run_entry(f'flask:\n  SECRET_KEY: {value}\n', writable=writable)
+                    self.assertNotEqual(effective, self.PLACEHOLDER)
+                    self.assertGreaterEqual(len(effective), 32)
+
+    def test_explicit_key_is_kept(self):
+        key = 'k' * 40
+        self.assertEqual(self.run_entry(f'flask:\n  SECRET_KEY: {self.PLACEHOLDER}\n',
+                                        env={'PROXYWEB_SECRET_KEY': key}), key)
+
+    def test_port_from_env_file_is_recorded_for_the_healthcheck(self):
+        import pathlib
+        self.run_entry('flask:\n  SECRET_KEY: ' + 'r' * 40 + '\n')
+        self.assertEqual(pathlib.Path('/tmp/proxyweb.port').read_text().strip(), '5055')
+
+
+class TestInlineHandlers(unittest.TestCase):
+    """A value quoted inside a double-quoted inline handler is unsafe even when
+    HTML-escaped: the browser decodes &#39; back to ' before running the code,
+    so a quote in the value ends the JS string (config_diff, misc categories).
+    Pass values as JSON (attribute-escaped) or via |tojson in single quotes."""
+
+    def test_no_quoted_interpolation_in_inline_handlers(self):
+        import pathlib
+        import re as _re
+        pattern = _re.compile(r"""on[a-z]+="[^"]*'(\$\{|\{\{)""")
+        for path in [*pathlib.Path('templates').glob('*.html'), *pathlib.Path('static/js').glob('*.js')]:
+            for number, line in enumerate(path.read_text().splitlines(), 1):
+                with self.subTest(file=str(path), line=number):
+                    self.assertIsNone(pattern.search(line), line.strip())
+

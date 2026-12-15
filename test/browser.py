@@ -170,6 +170,195 @@ def exercise(browser, mobile):
     return failures
 
 
+def signed_in(browser, theme='light', width=1440):
+    ctx = browser.new_context(viewport={'width': width, 'height': 900})
+    ctx.add_init_script(f"localStorage.setItem('proxyweb.theme', '{theme}')")
+    page = ctx.new_page()
+    page.set_default_timeout(8000)
+    page.goto(URL + '/login')
+    page.fill('#username', 'admin')
+    page.fill('#password', 'admin42')
+    page.click('.btn-login')
+    page.wait_for_url(URL + '/')
+    return ctx, page
+
+
+XSS = '<img src=x onerror="window.__xss=1">'
+
+
+def regressions(browser):
+    """One check per bug found by the walkthrough and the code reviews, so
+    none of them comes back. Returns axe findings for dark-theme states."""
+    findings = []
+    ctx, page = signed_in(browser)
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+
+    # Stored XSS: server-side table cells were inserted as HTML, and the
+    # catch-all renderer overrode digest_text's escaping.
+    def inject(route):
+        response = route.fetch()
+        body = response.json()
+        if body.get('data'):
+            body['data'][0] = [XSS] * len(body['data'][0])
+        route.fulfill(response=response, json=body)
+    page.route('**/api/table_data*', inject)
+    page.goto(URL + '/proxysql_mysql/stats/stats_mysql_query_digest/')
+    page.wait_for_selector('#proxywebtable tbody tr td:not(.dataTables_empty)')
+    page.wait_for_timeout(300)
+    assert page.evaluate('window.__xss') is None, 'server-side cell value executed as HTML'
+    assert page.locator('#proxywebtable tbody img').count() == 0, 'server-side cell value rendered as an element'
+    assert XSS in page.locator('#proxywebtable tbody tr').first.inner_text(), 'escaped value is shown as text'
+    page.unroute('**/api/table_data*')
+
+    # Tooltips of replaced rows leaked (and an open one stayed on screen).
+    page.evaluate("""() => {
+        const el = document.querySelector('#proxywebtable tbody td');
+        el.setAttribute('data-bs-toggle', 'tooltip'); el.title = 'probe';
+        new bootstrap.Tooltip(el).show();
+    }""")
+    page.wait_for_selector('.tooltip')
+    page.evaluate("$('#proxywebtable').DataTable().page('next').draw('page')")
+    page.wait_for_timeout(800)
+    assert page.locator('.tooltip').count() == 0, 'tooltip of a replaced row left on screen'
+
+    # Editor scripts must not block the first paint.
+    for src in ('codemirror/lib/codemirror.js', 'codemirror/mode/sql/sql.js', 'sql-formatter/dist/sql-formatter.min.js'):
+        assert page.locator(f'script[src$="{src}"][defer]').count() == 1, f'{src} is not deferred'
+
+    # SQL splitting follows SQLite (ProxySQL admin) rules; LOAD/SAVE is found
+    # after comments; review text keeps ';' inside values.
+    page.goto(URL + '/proxysql_mysql/main/mysql_servers/')
+    page.wait_for_selector('.edit-btn')
+    checks = page.evaluate("""() => [
+        hasLoadSave("/* x */ LOAD MYSQL SERVERS TO RUNTIME"),
+        hasLoadSave("UPDATE mysql_query_rules SET match_pattern = '^/foo\\\\'; LOAD MYSQL QUERY RULES TO RUNTIME"),
+        hasLoadSave("UPDATE t SET c = '; LOAD x'"),
+        statementPerLine("UPDATE t SET c = 'a;b'; SELECT 1")]""")
+    assert checks == [True, True, False, "UPDATE t SET c = 'a;b';\nSELECT 1;"], checks
+
+    # Keyboard: editing focuses the row; Escape cancels and returns focus.
+    page.locator('.edit-btn').first.click()
+    assert page.evaluate("!!document.activeElement.closest('tr.editing')"), 'edit mode did not focus the row'
+    # Export CSV while editing would include hidden columns.
+    page.locator('button', has_text='Export CSV').click()
+    expect(page.locator('#toast-region')).to_contain_text('before exporting')
+    page.keyboard.press('Escape')
+    expect(page.locator('tr.editing')).to_have_count(0)
+    assert page.evaluate("document.activeElement.classList.contains('edit-btn')"), 'focus not returned to Edit'
+
+    # Quick Queries submenus work from the keyboard and keep aria-expanded in sync.
+    page.click('#sqlEditorToggle') if not page.locator('#sqlEditorCollapse.show').count() else None
+    page.click('#quickQueriesBtn')
+    trigger = page.locator('ul[aria-labelledby="quickQueriesBtn"] .dropdown-submenu > .has-submenu').first
+    trigger.focus()
+    page.keyboard.press('ArrowRight')
+    page.wait_for_timeout(200)
+    assert page.evaluate("!!document.activeElement.closest('.submenu')"), 'ArrowRight did not enter the submenu'
+    assert trigger.get_attribute('aria-expanded') == 'true'
+    page.keyboard.press('ArrowLeft')
+    assert page.evaluate("document.activeElement.classList.contains('has-submenu')"), 'ArrowLeft did not return'
+    assert trigger.get_attribute('aria-expanded') == 'false'
+    page.keyboard.press('Escape')
+
+    # After a SELECT the result rows are on screen.
+    page.evaluate("""() => { const f = document.getElementById('sqlEditorForm');
+        f.elements.sql.value = 'SELECT hostgroup_id, hostname, status FROM mysql_servers';
+        HTMLFormElement.prototype.submit.call(f); }""")
+    page.wait_for_load_state()
+    page.wait_for_timeout(500)
+    assert page.evaluate("document.querySelector('#proxywebtable tbody').getBoundingClientRect().bottom <= innerHeight"), \
+        'query result rows below the fold'
+    assert page.locator('.alert-success pre').count() == 0, 'success box repeats the query again'
+
+    # Config diff: the comparison columns stay first (sticky CSS pins 1-3);
+    # inline handler arguments are JSON-encoded so a quote cannot escape.
+    page.goto(URL + '/proxysql_mysql/config_diff/')
+    expect(page.locator('#total-tables')).not_to_have_text('-')
+    page.wait_for_selector('.unified-config-table')
+    heads = page.locator('.unified-config-table').first.locator('thead th')
+    assert [heads.nth(i).inner_text().strip() for i in range(4)] == ['Disk', 'Memory', 'Runtime', 'Change']
+    assert heads.nth(0).evaluate("e => getComputedStyle(e).position") == 'sticky'
+    probe = "x');window.__xss=1;//\"'"
+    result = page.evaluate("""probe => { const d = document.createElement('div');
+        d.innerHTML = `<button onclick="window.__arg = (${jsArg(probe)})">b</button>`;
+        d.firstChild.click(); return [window.__xss || null, window.__arg]; }""", probe)
+    assert result == [None, probe], result
+    ctx.close()
+
+    # Settings: Test Connection looks up the stored password under the saved
+    # name, even after the name field was edited.
+    ctx, page = signed_in(browser)
+    page.goto(URL + '/settings/edit/')
+    page.wait_for_selector('#server_0_name', state='attached')
+    original = page.locator('#server_0_name').input_value()
+    page.evaluate("document.querySelectorAll('.server-collapse-btn').forEach(b => b.click())")
+    page.fill('#server_0_name', original + '_renamed')
+    with page.expect_request('**/settings/test_connection/') as request:
+        page.locator('button', has_text='Test Connection').first.click()
+    assert request.value.post_data_json['server'] == original, request.value.post_data_json
+    page.goto(URL + '/settings/edit/')   # discard the rename
+    page.wait_for_selector('#server_0_name', state='attached')
+
+    # A backup preview arriving after the user typed must not replace the text.
+    page.click('#btn-raw-yaml')
+    expect(page.locator('#settings-raw')).to_have_value(re.compile('servers:'))
+    def slow_snapshot(route):
+        page.wait_for_timeout(700)
+        route.continue_()
+    page.route('**/settings/export/?snapshot=*', slow_snapshot)
+    if page.locator('#snapshot option').count():
+        page.evaluate("previewBackup(document.getElementById('snapshot').value)")
+        page.locator('#settings-raw').press('End')
+        page.keyboard.type('# typed meanwhile')
+        page.wait_for_timeout(1200)
+        assert '# typed meanwhile' in page.locator('#settings-raw').input_value(), 'preview replaced typed text'
+    page.unroute('**/settings/export/?snapshot=*')
+    ctx.close()
+
+    # Clear works even when CodeMirror fails to load.
+    ctx, page = signed_in(browser)
+    page.route('**/codemirror/lib/codemirror.js', lambda route: route.abort())
+    page.goto(URL + '/proxysql_mysql/main/mysql_servers/')
+    page.click('#sqlEditorToggle') if not page.locator('#sqlEditorCollapse.show').count() else None
+    page.fill('#sql', 'SELECT 1')
+    page.click('#clearQuery')
+    assert page.locator('#sql').input_value() == '', 'Clear does nothing without CodeMirror'
+    ctx.close()
+
+    # Dark theme: open menus and the Skip Variables modal stay readable.
+    ctx, page = signed_in(browser, theme='dark')
+    page.goto(URL + '/proxysql_mysql/main/mysql_servers/')
+    page.click('#sqlEditorToggle') if not page.locator('#sqlEditorCollapse.show').count() else None
+    page.click('#quickQueriesBtn')
+    page.locator('ul[aria-labelledby="quickQueriesBtn"] .dropdown-submenu > .has-submenu').first.focus()
+    page.keyboard.press('ArrowRight')
+    page.wait_for_timeout(300)
+    findings.extend(audit(page, 'regressions dark quick-queries submenu'))
+    page.keyboard.press('Escape')
+    page.goto(URL + '/proxysql_mysql/config_diff/')
+    expect(page.locator('#total-tables')).not_to_have_text('-')
+    page.evaluate('showSkipVariablesModal()')
+    page.wait_for_selector('#skip-variables-modal')
+    findings.extend(audit(page, 'regressions dark skip-variables modal'))
+    ctx.close()
+
+    # Phones: the submenu stays inside its menu (the mobile CSS lays it out).
+    ctx, page = signed_in(browser, width=390)
+    page.goto(URL + '/proxysql_mysql/main/mysql_servers/')
+    page.click('#sqlEditorToggle') if not page.locator('#sqlEditorCollapse.show').count() else None
+    page.click('#quickQueriesBtn')
+    page.locator('ul[aria-labelledby="quickQueriesBtn"] .dropdown-submenu > .has-submenu').first.click()
+    page.wait_for_timeout(300)
+    assert page.evaluate("[...document.querySelectorAll('.submenu.show')].every(s => s.closest('.dropdown-submenu'))"), \
+        'submenu moved out of its menu on a phone'
+    ctx.close()
+
+    real_errors = [e for e in errors if 'CodeMirror' not in e]
+    assert not real_errors, real_errors
+    return findings
+
+
 # Every main page, as (path, (database, table) for table views else None).
 # The long table name exercises breadcrumb truncation.
 TOUR = [
@@ -213,6 +402,7 @@ def layout_problems(page, width, table_view):
             problems.append('breadcrumb wraps or is clipped')
     elif m['pageOverflow'] > 1:
         problems.append(f"page overflows horizontally by {m['pageOverflow']}px")
+    problems += version_problems(page)
     if not table_view and m['crumbs']:
         problems.append(f"breadcrumb {m['crumbText']!r} on a page that is not a table view")
     if table_view:
@@ -222,21 +412,28 @@ def layout_problems(page, width, table_view):
     return problems
 
 
-def login_problems(page):
+def version_problems(page):
+    """The version label belongs at the bottom-right of the page, below the
+    content, not floating over it (position: fixed) or beside it."""
     m = page.evaluate("""() => {
-        const card = document.querySelector('.login-container, .login-card').getBoundingClientRect();
         const v = document.querySelector('.version-link');
-        const vr = v && v.getBoundingClientRect();
-        return {offCentre: Math.abs(card.left + card.width / 2 - innerWidth / 2),
-                version: v ? [getComputedStyle(v).position, vr.right <= innerWidth, vr.bottom <= innerHeight,
-                              vr.left > innerWidth / 2] : null};
+        if (!v) return null;
+        const r = v.getBoundingClientRect();
+        return {position: getComputedStyle(v).position, right: innerWidth - r.right, left: r.left,
+                gap: document.documentElement.scrollHeight - (r.bottom + scrollY)};
     }""")
-    problems = []
-    if m['offCentre'] > 2:
-        problems.append(f"login card is {m['offCentre']:.0f}px off centre")
-    if m['version'] and m['version'] != ['fixed', True, True, True]:
-        problems.append(f"version label not fixed in the bottom-right corner: {m['version']}")
-    return problems
+    if m and (m['position'] == 'fixed' or m['gap'] > 12 or m['right'] < 0 or m['left'] < page.viewport_size['width'] / 2):
+        return [f'version label not at the bottom-right of the page: {m}']
+    return []
+
+
+def login_problems(page):
+    off = page.evaluate("""() => {
+        const card = document.querySelector('.login-card').getBoundingClientRect();
+        return Math.abs(card.left + card.width / 2 - innerWidth / 2);
+    }""")
+    problems = [f'login card is {off:.0f}px off centre'] if off > 2 else []
+    return problems + version_problems(page)
 
 
 def tour(browser):
@@ -291,6 +488,8 @@ if __name__ == '__main__':
         print(channel, 'page tour', flush=True)
         tour_findings, layout = tour(browser)
         issues.extend(tour_findings)
+        print(channel, 'regressions', flush=True)
+        issues.extend(regressions(browser))
         browser.close()
     assert not layout, 'Layout problems reported above'
     assert not issues, 'Accessibility violations reported above'

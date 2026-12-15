@@ -26,5 +26,14 @@ jobs:
       - run: bash test/run_tests.sh --keep
       - run: |
           python test/browser.py
+      # A full user session with assertions per step; the screenshots are a
+      # visual record to skim for problems no assertion covers.
+      - run: python test/walkthrough.py
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: walkthrough-screenshots
+          path: test/log/walkthrough/
+          if-no-files-found: ignore
       - if: always()
         run: docker compose -f test/docker-compose.yml down --volumes
