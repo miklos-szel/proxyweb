@@ -114,7 +114,8 @@ dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 1rem; }
     .table-header .stat-item:nth-child(-n+2) { display: none; }
     .table-header .table-stats { flex-direction: row; flex-wrap: wrap; gap: 1rem; }
 }
-.version-link { position: static; display: block; width: fit-content; margin: 1rem 1rem 1rem auto; color: var(--muted); font-size: .8rem; }
+/* Stays fixed bottom-right (custom.css); only darker for readable contrast. */
+.version-link { color: var(--muted); }
 @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
     .fade-in { opacity: 1 !important; }
