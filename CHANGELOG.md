@@ -8,11 +8,6 @@ Tagged releases live at <https://github.com/miklos-szel/proxyweb/releases>.
 
 ## [Unreleased]
 
-### Fixed
-- Saving from the raw YAML editor stored the browser's CRLF line endings in
-  `config.yml`; it is now written with LF.
-- The default-credentials hint on the login page has readable contrast.
-
 ## [2.7.0] — 2026-12-15
 
 ### Security
@@ -74,6 +69,9 @@ Tagged releases live at <https://github.com/miklos-szel/proxyweb/releases>.
 - Editing one column of a row no longer turns another column's stored empty
   string into NULL.
 - `make proxyweb-run-mappedconf` mounted the config at the wrong path.
+- Saving from the raw YAML editor stored the browser's CRLF line endings in
+  `config.yml`; it is now written with LF.
+- The default-credentials hint on the login page has readable contrast.
 
 ## [2.6.0] — 2026-12-07
 
