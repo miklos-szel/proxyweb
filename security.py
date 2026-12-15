@@ -1,0 +1,152 @@
+"""Authentication and request policy shared by all entry points."""
+import fcntl
+import hmac
+import json
+import logging
+import os
+import time
+
+from flask import abort, g, request, session
+
+import mdb
+
+# Shipped placeholder; misc/entry.sh and `make install` replace it with a
+# random key. A dev run from a checkout keeps it, so it is only warned about.
+PLACEHOLDER_SECRET_KEY = '12345678901234567890'
+
+
+def positive_int(name, default):
+    value = int(os.getenv("PROXYWEB_" + name, default))
+    if value <= 0:
+        raise ValueError(f"PROXYWEB_{name} must be positive")
+    return value
+
+
+def signing_key(cfg, warn=True):
+    """Return flask.SECRET_KEY as str (YAML parses an all-digit key as int)."""
+    key = (cfg.get("flask") or {}).get("SECRET_KEY")
+    if key is None or str(key).strip() == "":
+        raise mdb.ConfigValidationError("flask.SECRET_KEY must not be empty.")
+    key = str(key)
+    if warn and (key == PLACEHOLDER_SECRET_KEY or len(key) < 32):
+        logging.warning("flask.SECRET_KEY is the shipped placeholder or shorter than 32 "
+                        "characters; set PROXYWEB_SECRET_KEY to a random value in production.")
+    return key
+
+
+def auth_version(cfg):
+    # A cookie contains only a keyed fingerprint, never credentials.
+    from flask import current_app
+    auth = dict(cfg["auth"])
+    auth["okta"] = mdb.get_okta_config(cfg)
+    payload = json.dumps(auth, sort_keys=True, default=str).encode()
+    return hmac.digest(str(current_app.secret_key).encode(), payload, "sha256").hex()
+
+
+def sign_in(cfg, role, identity=None):
+    session.clear()
+    session.permanent = True
+    session.update(logged_in=True, role=role, issued=time.time(), version=auth_version(cfg))
+    if identity:
+        session["sso_user"] = identity
+    else:
+        session["local_user"] = cfg["auth"].get(f"{role}_user") or role
+
+
+def audit_identity():
+    return (session.get("sso_user") or session.get("local_user")
+            or session.get("role") or g.get("actor", "anonymous"))
+
+
+def session_valid(cfg):
+    return (session.get("role") in ("admin", "readonly")
+            and session.get("version") == auth_version(cfg)
+            and time.time() - session.get("issued", 0) < positive_int("SESSION_MAX_SECONDS", 28800))
+
+
+def _state_dir():
+    directory = os.getenv("PROXYWEB_STATE_DIR",
+                          os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    return directory
+
+
+def _read_attempts(path):
+    """Return {ip: [expires, count]}; a missing or damaged file counts as empty
+    so a bad state file can never block every login."""
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        logging.warning("Ignoring unreadable login attempt file %s: %s", path, e)
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {ip: entry for ip, entry in data.items()
+            if isinstance(entry, list) and len(entry) == 2
+            and all(isinstance(v, int) for v in entry)}
+
+
+def login_allowed():
+    """Fixed-window limit per source address, shared by every worker through a
+    flock-guarded JSON file in the state directory (PROXYWEB_STATE_DIR)."""
+    limit = positive_int("LOGIN_ATTEMPTS", 10)
+    window = positive_int("LOGIN_WINDOW", 60)
+    now = int(time.time())
+    directory = _state_dir()
+    path = os.path.join(directory, "login_attempts.json")
+    ip = request.remote_addr or "unknown"
+    # Closing the lock file releases the flock.
+    with open(os.path.join(directory, "login_attempts.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        attempts = {k: v for k, v in _read_attempts(path).items() if v[0] > now}
+        expires, count = attempts.get(ip, [now + window, 0])
+        attempts[ip] = [expires, count + 1]
+        mdb.atomic_write(path, json.dumps(attempts))
+    if count + 1 > limit:
+        abort(429, description="Too many sign-in attempts. Try again shortly.",
+              retry_after=expires - now)
+
+
+def can_write(server):
+    return session.get("role") == "admin" and not mdb.get_read_only(server)
+
+
+def install(app, cfg):
+    app.config.update(SECRET_KEY=signing_key(cfg),
+                      SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
+                      SESSION_COOKIE_SECURE=os.getenv("PROXYWEB_SECURE_COOKIE") == "1",
+                      PERMANENT_SESSION_LIFETIME=positive_int("SESSION_IDLE_SECONDS", 1800),
+                      MAX_CONTENT_LENGTH=positive_int("REQUEST_BYTES", 2_097_152))
+    app.after_request(headers_and_audit)
+
+
+def headers_and_audit(response):
+    headers = response.headers
+    headers["X-Content-Type-Options"] = "nosniff"
+    headers["X-Frame-Options"] = "DENY"
+    headers["Referrer-Policy"] = "no-referrer"
+    headers["Content-Security-Policy"] = "frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+    policy = "Content-Security-Policy"
+    if os.getenv("PROXYWEB_ENFORCE_CSP") != "1":
+        policy += "-Report-Only"
+    headers[policy] = ("default-src 'self'; img-src 'self' data:; script-src 'self' 'unsafe-inline'; "
+                       "style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; "
+                       "base-uri 'self'; form-action 'self'")
+    if request.endpoint != "static":
+        headers["Cache-Control"] = "no-store"
+    if request.method == "POST" or request.endpoint in ("okta_callback", "dump_database", "settings_export"):
+        data = response.get_json(silent=True) if response.is_json else None
+        success = (response.status_code < 400 and not g.get("failed")
+                   and (not isinstance(data, dict) or data.get("success", True)))
+        if request.endpoint in ("login", "okta_callback"):
+            success = success and response.location == "/"
+        logging.info("audit %s", json.dumps({
+            "identity": audit_identity(),
+            "action": request.endpoint, "status": response.status_code,
+            "server": g.get("target") or (request.view_args or {}).get("server"),
+            "success": bool(success),
+        }))
+    return response

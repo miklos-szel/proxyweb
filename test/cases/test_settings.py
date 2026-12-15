@@ -2,6 +2,7 @@
 """Settings page: raw YAML save, structured UI form, hide_tables, recovery."""
 
 import unittest
+from testlib import csrf_for
 
 import yaml
 
@@ -56,6 +57,14 @@ class TestSettingsSave(unittest.TestCase):
         resp = self.s.session.post(f"{BASE_URL}/settings/save/", data=payload, timeout=10)
         self.assertEqual(resp.status_code, 400,
                          f"expected 400 for YAML missing auth, got {resp.status_code}")
+
+    def test_structured_editor_never_receives_secrets(self):
+        """/settings/load_ui/ (the structured editor) masks every stored secret;
+        a blank field keeps the stored value on save."""
+        cfg = self.s.get('/settings/load_ui/').json()['config']
+        self.assertFalse(cfg['auth']['admin_password'])
+        self.assertFalse(cfg['flask']['SECRET_KEY'])
+        self.assertFalse(cfg['servers'][SERVER]['dsn'][0]['passwd'])
 
     def test_get_settings_save_is_405(self):
         """Regression: GET /settings/save/ must be rejected with 405, not run save logic."""
@@ -261,7 +270,7 @@ class TestSettingsUIServer(unittest.TestCase):
             "server_0_dsn_0_db": "main",
             "auth_admin_user": USERNAME,
             "auth_admin_password": PASSWORD,
-            "flask_SECRET_KEY": "12345678901234567890",
+            "flask_SECRET_KEY": "",
         }
         resp = self.s.post_form("/settings/ui_save/", form_data)
         self.assertTrue(resp.json().get("success"), resp.text)
@@ -308,7 +317,7 @@ class TestSettingsUIServer(unittest.TestCase):
             "global_default_server": "proxysql",
             "auth_admin_user": "admin",
             "auth_admin_password": "admin42",
-            "flask_SECRET_KEY": "12345678901234567890",
+            "flask_SECRET_KEY": "",
         }
         # Use raw session post to avoid raise_for_status — the endpoint may
         # reject or accept the form; we care about the resulting config.
@@ -381,7 +390,7 @@ class TestCheckboxOnValueSaved(unittest.TestCase):
             "server_0_read_only_override": "on",
             "auth_admin_user": USERNAME,
             "auth_admin_password": PASSWORD,
-            "flask_SECRET_KEY": "12345678901234567890",
+            "flask_SECRET_KEY": "",
             "flask_TEMPLATES_AUTO_RELOAD": "on",
         }
         resp = self.s.session.post(
@@ -455,7 +464,7 @@ class TestProdWarningCheckboxSaved(unittest.TestCase):
             "server_0_dsn_0_db": "main",
             "auth_admin_user": USERNAME,
             "auth_admin_password": PASSWORD,
-            "flask_SECRET_KEY": "12345678901234567890",
+            "flask_SECRET_KEY": "",
         }
 
     def _ui_save(self, form_data):
@@ -524,6 +533,35 @@ class TestProdWarningCheckboxSaved(unittest.TestCase):
         page_off = self.s.get(f"/{SERVER}/main/mysql_servers/")
         self.assertNotIn('class="dropdown-table-filter"', page_off.text)
 
+    def test_prod_confirm_load_save_defaults_on_and_persists(self):
+        """global.prod_confirm_load_save (typed server name before LOAD/SAVE on
+        production servers) defaults to on when omitted, persists the checkbox
+        and reaches the page as PROD_CONFIRM only for a production server."""
+        page = self.s.get(f"/{SERVER}/main/mysql_servers/")
+        self.assertIn("const PROD_CONFIRM = false;", page.text,
+                      "a non-production server must not ask for the typed name")
+
+        form_data = self._base_form()
+        form_data["server_0_environment"] = "production"
+        form_data["global_prod_confirm_load_save"] = "on"
+        self._ui_save(form_data)
+        cfg = yaml.safe_load(self.s.get("/settings/export/").json()["yaml"])
+        self.assertIs(cfg["global"]["prod_confirm_load_save"], True)
+        self.assertEqual(cfg["servers"][SERVER]["environment"], "production")
+        self.assertIn("const PROD_CONFIRM = true;", self.s.get(f"/{SERVER}/main/mysql_servers/").text)
+
+        # Unchecked (omitted) -> false, and the page stops asking.
+        form_data.pop("global_prod_confirm_load_save")
+        self._ui_save(form_data)
+        cfg = yaml.safe_load(self.s.get("/settings/export/").json()["yaml"])
+        self.assertIs(cfg["global"]["prod_confirm_load_save"], False)
+        self.assertIn("const PROD_CONFIRM = false;", self.s.get(f"/{SERVER}/main/mysql_servers/").text)
+
+        # Key omitted from the file -> default on.
+        del cfg["global"]["prod_confirm_load_save"]
+        self.s.post_form("/settings/save/", {"settings": yaml.safe_dump(cfg, default_flow_style=False)})
+        self.assertIn("const PROD_CONFIRM = true;", self.s.get(f"/{SERVER}/main/mysql_servers/").text)
+
 
 class TestYamlValueEscaping(unittest.TestCase):
     """
@@ -567,7 +605,7 @@ class TestYamlValueEscaping(unittest.TestCase):
             "server_0_dsn_0_db": "main",
             "auth_admin_user": USERNAME,
             "auth_admin_password": PASSWORD,
-            "flask_SECRET_KEY": "12345678901234567890",
+            "flask_SECRET_KEY": "",
             "misc_adhoc_report_count": "1",
             "misc_adhoc_report_0_title": "Tricky, \"quoted\" report",
             "misc_adhoc_report_0_info": "info, with comma",
@@ -608,7 +646,7 @@ class TestYamlValueEscaping(unittest.TestCase):
             "server_0_dsn_0_db": "main",
             "auth_admin_user": USERNAME,
             "auth_admin_password": PASSWORD,
-            "flask_SECRET_KEY": "12345678901234567890",
+            "flask_SECRET_KEY": "",
             "misc_adhoc_report_count": "1",
             "misc_adhoc_report_0_title": "Multiline report",
             "misc_adhoc_report_0_info": "line one\nline two",
@@ -658,7 +696,7 @@ class TestUiSavePreservesSkipVariables(unittest.TestCase):
             "server_0_dsn_0_db": "main",
             "auth_admin_user": USERNAME,
             "auth_admin_password": PASSWORD,
-            "flask_SECRET_KEY": "12345678901234567890",
+            "flask_SECRET_KEY": "",
         }
         save_resp = self.s.post_form("/settings/ui_save/", form_data).json()
         self.assertTrue(save_resp.get("success"), save_resp)
@@ -683,7 +721,7 @@ class TestUiSavePreservesSkipVariables(unittest.TestCase):
             "server_0_dsn_0_db": "main",
             "auth_admin_user": USERNAME,
             "auth_admin_password": PASSWORD,
-            "flask_SECRET_KEY": "12345678901234567890",
+            "flask_SECRET_KEY": "",
         }
         save_resp = self.s.post_form("/settings/ui_save/", form_data).json()
         self.assertTrue(save_resp.get("success"), save_resp)
@@ -844,7 +882,7 @@ class TestSchemaApiWithoutSessionServer(unittest.TestCase):
         s = ProxyWebSession()
         s.session.post(
             f"{BASE_URL}/login",
-            data={"username": USERNAME, "password": PASSWORD},
+            data={"_csrf_token": csrf_for(s.session), "username": USERNAME, "password": PASSWORD},
             allow_redirects=False,
             timeout=10,
         )

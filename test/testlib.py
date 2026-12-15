@@ -41,6 +41,13 @@ DATABASE  = "main"
 # Session helper
 # ---------------------------------------------------------------------------
 
+def csrf_for(client, url=BASE_URL):
+    """CSRF token of ``client``'s session, read from the login page (login is
+    a CSRF-protected POST, so a fresh session needs one before signing in)."""
+    page = client.get(f"{url}/login", timeout=10)
+    return re.search(r'<meta name="csrf-token" content="([^"]+)"', page.text).group(1)
+
+
 class ProxyWebSession:
     """Authenticated requests session with automatic CSRF token handling."""
 
@@ -60,7 +67,7 @@ class ProxyWebSession:
     def login(self, username=USERNAME, password=PASSWORD):
         resp = self.session.post(
             f"{self.base_url}/login",
-            data={"username": username, "password": password},
+            data={"_csrf_token": csrf_for(self.session, self.base_url), "username": username, "password": password},
             allow_redirects=True,
             timeout=10,
         )

@@ -298,6 +298,26 @@ class TestSelectSyntaxErrorShownInline(unittest.TestCase):
         self.assertNotIn("see server logs", resp.text)
 
 
+class TestMysqlClientCommandsDisabled(unittest.TestCase):
+    """SQL changes run through the mysql CLI, which interprets client commands
+    such as ``\\! <shell command>`` (system) in its input.
+
+    Bug guarded: without ``--binary-mode`` a statement like ``\\! echo x`` ran
+    a shell command on the ProxyWeb host and was reported as a successful
+    change. With it, the text goes to ProxySQL as SQL and fails there.
+    """
+
+    def test_shell_escape_is_not_executed(self):
+        s = ProxyWebSession()
+        s.login()
+        s.get(f"/{SERVER}/{DATABASE}/global_variables/")
+        resp = s.post_form(f"/{SERVER}/{DATABASE}/global_variables/sql/",
+                           {"sql": "\\! echo proxyweb-binary-mode-probe"})
+        self.assertIn("Query Error", resp.text,
+                      "a mysql client shell escape must fail, not run on the host")
+        self.assertNotIn('role="status" class="alert-custom alert-success', resp.text)
+
+
 class TestRowApiUnknownServer(unittest.TestCase):
     """Row APIs must reject an unknown server with a clear 400.
 

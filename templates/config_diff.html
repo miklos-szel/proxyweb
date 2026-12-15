@@ -419,6 +419,11 @@
             </div>
         </div>
 
+        <div class="d-flex flex-wrap gap-3 mb-3">
+            <label><input id="changesOnly" type="checkbox" checked> Changed rows only</label>
+            <label><input id="syncScroll" type="checkbox"> Link horizontal scrolling</label>
+            <span>✓ Present · ✗ Absent · – Not applicable</span>
+        </div>
         <div class="diff-content" id="diff-content">
             <div class="loading-state">
                 <i class="fas fa-spinner fa-3x"></i>
@@ -526,6 +531,8 @@ function displayDiff(diffData) {
     const container = document.getElementById('diff-content');
 
     // Store skip variables globally for use in row filtering
+    window.configRevision = diffData.revision;
+    document.getElementById('changesOnly').onchange = () => displayDiff(diffData);
     window.configDiffSkipVariables = diffData.config_diff_skip_variable || [];
     window.configDiffIdentityColumns = diffData.identity_columns || {};
 
@@ -617,7 +624,7 @@ function displayDiff(diffData) {
                     </span>
                 </div>`;
 
-        html += '<div class="unified-table-wrapper">';
+        html += '<div class="unified-table-wrapper" tabindex="0" role="region" aria-label="Layer comparison">';
         html += buildUnifiedTable(table.table_name, unifiedRows, table);
         html += '</div>';
 
@@ -667,6 +674,11 @@ function displayDiff(diffData) {
     }
 
     container.innerHTML = html;
+    const wrappers = container.querySelectorAll('.unified-table-wrapper');
+    wrappers.forEach(wrapper => wrapper.addEventListener('scroll', () => {
+        if (!document.getElementById('syncScroll').checked || !wrapper.matches(':hover, :focus-within')) return;
+        wrappers.forEach(other => { if (other !== wrapper) other.scrollLeft = wrapper.scrollLeft; });
+    }));
 
     document.getElementById('tables-with-diff').textContent = actualTablesWithDiff;
     // Tables we could not read are excluded from the percentage rather than
@@ -857,7 +869,9 @@ function buildUnifiedRows(table) {
     }
 
     // Filter to only show rows with differences
-    return Array.from(rowMap.values()).filter(row => hasRowDifferences(row));
+    const rows = Array.from(rowMap.values());
+    const changed = rows.filter(row => hasRowDifferences(row));
+    return changed.length && !document.getElementById('changesOnly').checked ? rows : changed;
 }
 
 function buildUnifiedTable(tableName, rows, tableData) {
@@ -993,7 +1007,7 @@ function buildUnifiedTable(tableName, rows, tableData) {
     html += '<thead><tr>';
 
     // Presence columns FIRST (left side)
-    html += '<th class="presence-col">Disk</th>';
+    html += '<th>Change</th><th class="presence-col">Disk</th>';
     html += '<th class="presence-col">Memory</th>';
     html += '<th class="presence-col">Runtime</th>';
 
@@ -1066,7 +1080,7 @@ function buildUnifiedTable(tableName, rows, tableData) {
                     return; // Skip this group entirely
                 }
 
-                html += `<tr class="env-subrow">`;
+                html += `<tr class="env-subrow"><td>Modified</td>`;
 
                 // Presence cells - show which environments have this signature
                 envs.forEach((e, idx) => {
@@ -1100,7 +1114,11 @@ function buildUnifiedTable(tableName, rows, tableData) {
             });
         } else {
             // No differences - show single compact row
-            html += `<tr>`;
+            const label = !row.disk && row.memory ? 'Added in memory' :
+                row.disk && !row.memory ? 'Removed from memory' :
+                !row.memory && row.runtime ? 'Runtime only' :
+                !row.runtime && !runtimeNA ? 'Missing in runtime' : 'Unchanged';
+            html += `<tr><td>${label}</td>`;
 
             // Presence cells
             html += `<td class="presence-cell ${row.disk ? 'presence-yes' : 'presence-no'}">
@@ -1305,6 +1323,7 @@ function persistSkipVariables(skipList, successMessage) {
     fetch('/api/update_config_skip_variables', {
         method: 'POST',
         headers: {
+            'If-Match': window.configRevision,
             'Content-Type': 'application/json',
             'X-CSRF-Token': getCsrfToken(),
         },

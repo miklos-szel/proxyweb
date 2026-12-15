@@ -1,5 +1,15 @@
 {% extends 'list_dbs.html' %}
 
+{% block head %}
+<link rel="stylesheet" href="/static/vendor/codemirror/lib/codemirror.css">
+<link rel="stylesheet" href="/static/vendor/codemirror/theme/material-darker.css">
+<script src="/static/vendor/codemirror/lib/codemirror.js"></script>
+<script src="/static/vendor/codemirror/mode/sql/sql.js"></script>
+<script src="/static/vendor/sql-formatter/dist/sql-formatter.min.js"></script>
+<script defer src="/static/js/editor.js"></script>
+<script defer src="/static/js/columns.js"></script>
+{% endblock %}
+
 {% block show_table_info %}
 <style>
 
@@ -345,7 +355,7 @@
                                 <i class="fas fa-bolt"></i> Quick Queries
                             </button>
                             <ul class="dropdown-menu" aria-labelledby="quickQueriesBtn">
-                                {% for item in nav_misc|sort if item != 'apply_config' %}
+                                {% for item in nav_misc|sort if item in ['adhoc_report', 'update_config'] %}
                                     <li class="dropdown-submenu">
                                         <button type="button" class="dropdown-item has-submenu" aria-haspopup="true" aria-expanded="false">
                                             <i class="fas fa-folder me-2"></i>{{ item|replace('_', ' ')|title }}
@@ -408,13 +418,14 @@
                 <form id="sqlEditorForm" action="/{{ session.get('server', '') }}/{{ session.get('database', '') }}/{{ session.get('table', '') }}/sql/" method="post">
                     <input type="hidden" name="_csrf_token" value="{{ session.get('csrf_token', '') }}">
                     <div class="mb-3">
-                        <textarea class="form-control font-monospace" name="sql" id="sql" rows="6" placeholder="Enter your SQL query here... (Ctrl+Enter to execute)">{{ submitted_sql or '' }}</textarea>
+                        <textarea aria-label="SQL query" class="form-control font-monospace" name="sql" id="sql" rows="6" placeholder="Enter your SQL query here... (Ctrl+Enter to execute)">{{ submitted_sql or '' }}</textarea>
                     </div>
                     <div class="d-flex align-items-center gap-2 flex-wrap">
                         <button type="submit" class="btn btn-primary">
                             <i class="fas fa-play"></i> Execute Query
                         </button>
-                        <button type="button" class="btn btn-outline-secondary" onclick="document.getElementById('sql').value = ''; document.getElementById('sql').focus();">
+                        <button type="button" class="btn btn-outline-secondary" id="formatQuery">Format SQL</button>
+                        <button type="button" class="btn btn-outline-secondary" id="clearQuery">
                             <i class="fas fa-eraser"></i> Clear
                         </button>
                         <span class="text-muted small ms-2 d-none d-sm-inline">Tip: press <kbd>Ctrl</kbd>+<kbd>Enter</kbd> to run</span>
@@ -422,7 +433,7 @@
                 </form>
 
                 {% if error %}
-                    <div class="alert-custom alert-danger mt-3">
+                    <div role="alert" class="alert-custom alert-danger mt-3">
                         <i class="fas fa-exclamation-triangle me-2"></i>
                         <strong>Query Error</strong>
                         <pre>{{ submitted_sql or '' }}</pre>
@@ -431,7 +442,7 @@
                 {% endif %}
 
                 {% if message %}
-                    <div class="alert-custom alert-success mt-3">
+                    <div role="status" class="alert-custom alert-success mt-3">
                         <i class="fas fa-check-circle me-2"></i>
                         <strong>Success</strong>
                         <pre>{{ submitted_sql or '' }}</pre>
@@ -461,9 +472,14 @@
                     {{ session.get('table', '') }} Table
                 {% endif %}
             </h1>
+            <div class="d-flex gap-2 flex-wrap">
+            <div class="dropdown">
+                <button class="btn btn-outline-secondary btn-sm dropdown-toggle" data-bs-toggle="dropdown" data-bs-auto-close="outside">Columns</button>
+                <div id="columnOptions" class="dropdown-menu p-3"></div>
+            </div>
             <button type="button" class="btn btn-outline-secondary btn-sm" onclick="exportTableToCsv()" title="Export visible rows as CSV">
                 <i class="fas fa-file-csv me-1"></i>Export CSV
-            </button>
+            </button></div>
         </div>
         <div class="table-stats">
             <div class="stat-item">
@@ -501,7 +517,7 @@
         var tableName = {{ session.get('table', '') | tojson }};
     </script>
 
-    <div class="table-scroll-wrapper">
+    <div class="table-scroll-wrapper" tabindex="0" role="region" aria-label="Table results">
         <table id="proxywebtable" class="table table-hover table-striped mb-0" aria-label="{{ session.get('table', '') }} table">
             <thead class="sticky-header">
                 <tr>
@@ -665,7 +681,8 @@ function loadSqlIntoEditor(sql) {
     }
 
     textarea.value = formatSqlStatements(sql);
-    textarea.focus();
+    textarea.dispatchEvent(new Event('queryLoaded'));
+    if (!window.sqlEditor) textarea.focus();
 
     // Expand the SQL editor if collapsed
     const collapseElement = document.getElementById('sqlEditorCollapse');
@@ -704,7 +721,7 @@ function loadQueryWithInfo(sqlVarName, infoVarName) {
 }
 
 // Define SQL query variables and info variables for quick access
-{% for item in nav_misc|sort if item != 'apply_config' %}
+{% for item in nav_misc|sort if item in ['adhoc_report', 'update_config'] %}
 {% for subitem in nav_misc[item] %}
 window['{{ item }}_item_{{ loop.index }}'] = {{ subitem.get('sql', '')|tojson }};
 window['{{ item }}_info_{{ loop.index }}'] = {{ subitem.get('info', '')|tojson }};
@@ -729,16 +746,13 @@ function exportTableToCsv() {
     const table = document.getElementById('proxywebtable');
     if (!table) return;
     const headers = Array.from(table.querySelectorAll('thead th'))
-        .filter(th => !th.classList.contains('actions-header'))
+        .filter(th => !th.hidden && !th.classList.contains('actions-header'))
         .map(th => th.textContent.trim());
-    const csvEscape = (v) => {
-        const s = v === null || v === undefined ? '' : String(v);
-        return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
-    };
+    const csvEscape = csvEscapeCell;
     const lines = [headers.map(csvEscape).join(',')];
     table.querySelectorAll('tbody tr').forEach(tr => {
         if (!isValidDataRow(tr)) return;
-        const cells = Array.from(tr.querySelectorAll('td:not(.edit-controls)'));
+        const cells = Array.from(tr.querySelectorAll('td:not(.edit-controls)')).filter(td => !td.hidden);
         const rowVals = cells.map(td => {
             const fullDigest = td.querySelector('.digest-full');
             if (fullDigest) return fullDigest.textContent;
@@ -748,6 +762,7 @@ function exportTableToCsv() {
         lines.push(rowVals.map(csvEscape).join(','));
     });
     const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/csv;charset=utf-8;' });
+    if (blob.size > {{ export_limit }}) return showNotification('CSV exceeds export limit. Reduce the page size.', 'error');
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -815,7 +830,7 @@ document.addEventListener('DOMContentLoaded', function() {
             sqlTextarea.addEventListener('keydown', function(e) {
                 if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
                     e.preventDefault();
-                    sqlForm.submit();
+                    sqlForm.requestSubmit();
                 }
             });
         }

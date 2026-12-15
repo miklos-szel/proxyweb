@@ -3,6 +3,7 @@
 
 import copy
 import unittest
+from testlib import csrf_for
 from urllib.parse import urlparse
 
 import yaml
@@ -182,7 +183,7 @@ class TestFreshSessionRoutes(unittest.TestCase):
         s = ProxyWebSession()
         resp = s.session.post(
             f"{BASE_URL}/login",
-            data={"username": USERNAME, "password": PASSWORD},
+            data={"_csrf_token": csrf_for(s.session), "username": USERNAME, "password": PASSWORD},
             allow_redirects=False,
             timeout=10,
         )

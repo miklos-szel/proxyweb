@@ -6,6 +6,7 @@
 // All mutable page state in one place
 const formState = {
     configData: {},
+    revision: null,
     serverCount: 0,
     nextServerIndex: 0,      // monotonically increasing; never decremented
     nextDsnIndex: {},        // per serverIndex; never decremented
@@ -55,8 +56,13 @@ document.addEventListener('DOMContentLoaded', function() {
 function setupDirtyTracking() {
     const uiForm = document.getElementById('settings-form');
     if (uiForm) {
-        uiForm.addEventListener('input', () => { formState.dirty = true; });
-        uiForm.addEventListener('change', () => { formState.dirty = true; });
+        uiForm.addEventListener('input', event => {
+            if (event.target.id === 'theme') return;
+            formState.dirty = true;
+            const section = event.target.closest('.ui-editor-section');
+            if (section) section.dataset.changed = 'true';
+        });
+        uiForm.addEventListener('change', event => { if (event.target.id !== 'theme') formState.dirty = true; });
     }
     const rawTextarea = document.getElementById('settings-raw');
     if (rawTextarea) {
@@ -111,6 +117,7 @@ function loadConfig() {
         .then(jsonOrThrow)
         .then(data => {
             if (data.success) {
+                formState.revision = data.revision;
                 formState.configData = data.config;
                 populateForm(data.config);
             }
@@ -139,6 +146,7 @@ function populateForm(config) {
     document.getElementById('global_read_only').checked = false;
     document.getElementById('global_prod_warning').checked = true;
     document.getElementById('global_filter_tables').checked = false;
+    document.getElementById('global_prod_confirm_load_save').checked = true;
     document.getElementById('global_hide_tables_container').innerHTML = '';
     const skipVarsContainer = document.getElementById('global_skip_variables_container');
     if (skipVarsContainer) skipVarsContainer.innerHTML = '';
@@ -162,6 +170,10 @@ function populateForm(config) {
 
         if (typeof global.filter_tables !== 'undefined') {
             document.getElementById('global_filter_tables').checked = Boolean(global.filter_tables);
+        }
+
+        if (typeof global.prod_confirm_load_save !== 'undefined') {
+            document.getElementById('global_prod_confirm_load_save').checked = Boolean(global.prod_confirm_load_save);
         }
 
         if (global.hide_tables && Array.isArray(global.hide_tables)) {
@@ -214,17 +226,11 @@ function populateForm(config) {
             document.getElementById('auth_admin_user').value = auth.admin_user;
         }
 
-        if (auth.admin_password) {
-            document.getElementById('auth_admin_password').value = auth.admin_password;
-        }
 
         if (auth.readonly_user) {
             document.getElementById('auth_readonly_user').value = auth.readonly_user;
         }
 
-        if (auth.readonly_password) {
-            document.getElementById('auth_readonly_password').value = auth.readonly_password;
-        }
 
         if (auth.okta) {
             const okta = auth.okta;
@@ -355,15 +361,42 @@ function switchMode(mode, reload = true) {
         btnRawYaml.classList.add('active');
         btnUiEditor.classList.remove('active');
         if (!reload || formState.rawDirty) return;
-        // Refresh the textarea with the current saved config
+        // Refresh the textarea (and the revision it is saved against) with
+        // the current saved config
         fetch('/settings/export/')
             .then(jsonOrThrow)
             .then(data => {
-                if (data.success) {
-                    document.getElementById('settings-raw').value = data.yaml;
+                // Edits typed while the request was in flight win.
+                if (data.success && !formState.rawDirty) {
+                    const editor = document.getElementById('settings-raw');
+                    editor.value = data.yaml;
+                    editor.form.elements.revision.value = data.revision;
                 }
             });
     }
+}
+
+/**
+ * Load a dated backup into the raw YAML editor for review. Nothing is
+ * written until the user saves; the save is still checked against the
+ * revision of the live file.
+ */
+function previewBackup(snapshot) {
+    const load = async () => {
+        try {
+            const response = await fetch('/settings/export/?snapshot=' + encodeURIComponent(snapshot));
+            const data = await jsonOrThrow(response);
+            const editor = document.getElementById('settings-raw');
+            editor.value = data.yaml;
+            editor.form.elements.revision.value = data.revision;
+            switchMode('raw', false);
+            formState.rawDirty = true;
+            formState.dirty = true;
+        } catch (e) { showNotification(e.message, 'error'); }
+    };
+    if (!formState.rawDirty) return load();
+    confirmAction('Replace unsaved YAML edits?',
+        'Previewing ' + snapshot + ' replaces the unsaved text in the raw editor.', 'Preview backup', load);
 }
 
 /**
@@ -418,6 +451,12 @@ function addServer(serverName = '', serverData = null, markDirty = false) {
         </div>
 
         <div class="form-group">
+            <input type="hidden" name="server_${serverIndex}_source" value="${escapeHtmlAttr(serverName || '')}">
+            <label for="server_${serverIndex}_environment">Environment</label>
+            <select class="form-select mb-2" id="server_${serverIndex}_environment" name="server_${serverIndex}_environment">
+                <option value="auto">Detect from name</option><option value="production">Production</option>
+                <option value="staging">Staging</option><option value="test">Test</option><option value="development">Development</option>
+            </select>
             <label for="server_${serverIndex}_name">Server Name</label>
             <input type="text" id="server_${serverIndex}_name" name="server_${serverIndex}_name"
                    class="form-control" placeholder="proxysql" value="${escapeHtmlAttr(serverName || '')}" />
@@ -469,6 +508,7 @@ function addServer(serverName = '', serverData = null, markDirty = false) {
     if (serverData) {
         document.getElementById(`server_${serverIndex}_name`).value = serverName;
 
+        document.getElementById(`server_${serverIndex}_environment`).value = serverData.environment || 'auto';
         if (serverData.read_only !== undefined) {
             document.getElementById(`server_${serverIndex}_read_only_override`).checked = serverData.read_only;
         }
@@ -523,6 +563,7 @@ function testServerConnection(serverIndex, button) {
         host: getVal('host'),
         port: getVal('port') || '6032',
         user: getVal('user'),
+        server: document.getElementById(`server_${serverIndex}_name`).value,
         passwd: (document.getElementById(`server_${serverIndex}_dsn_0_passwd`) || {}).value || '',
         db: getVal('db') || 'main',
     };
@@ -603,8 +644,8 @@ function addDSN(serverIndex, dsnData = null, dsnIndex = null) {
             <div class="col-md-6">
                 <div class="form-group">
                     <label for="server_${serverIndex}_dsn_${index}_port">Port</label>
-                    <input type="text" id="server_${serverIndex}_dsn_${index}_port" name="server_${serverIndex}_dsn_${index}_port"
-                           class="form-control" placeholder="16032" />
+                    <input id="server_${serverIndex}_dsn_${index}_port" name="server_${serverIndex}_dsn_${index}_port"
+                           class="form-control" type="number" min="1" max="65535" placeholder="6032" />
                 </div>
             </div>
         </div>
@@ -622,7 +663,7 @@ function addDSN(serverIndex, dsnData = null, dsnIndex = null) {
                     <label for="server_${serverIndex}_dsn_${index}_passwd">Password</label>
                     <div class="input-group">
                         <input type="password" id="server_${serverIndex}_dsn_${index}_passwd" name="server_${serverIndex}_dsn_${index}_passwd"
-                               class="form-control" placeholder="********" />
+                               class="form-control" placeholder="Unchanged if blank" autocomplete="new-password" />
                         <button type="button" class="btn btn-outline-secondary" onclick="togglePasswordVisibility('server_${serverIndex}_dsn_${index}_passwd', this)" aria-label="Toggle password visibility" title="Show/hide password">
                             <i class="fas fa-eye"></i>
                         </button>
@@ -832,7 +873,11 @@ function setupFormHandlers() {
     if (form) {
         form.addEventListener('submit', function(e) {
             e.preventDefault();
-            saveSettings();
+            if (!formState.revision) return showNotification('Reload settings before saving.', 'error');
+            const groups = [...form.querySelectorAll('.ui-editor-section')].filter(section =>
+                section.dataset.changed).map(section => section.querySelector('h4')?.innerText.trim());
+            confirmAction('Save configuration?', 'Review changes in ' + (groups.join(', ') || 'server or list settings') +
+                '. Authentication changes require signing in again.', 'Save', saveSettings);
         });
     }
 }
@@ -846,6 +891,7 @@ function setupFormHandlers() {
 function saveSettings() {
     const form = document.getElementById('settings-form');
     const formData = new FormData(form);
+    formData.set('revision', formState.revision);
     const submitBtn = form.querySelector('button[type="submit"]');
 
     setButtonLoading(submitBtn, true);
@@ -862,6 +908,8 @@ function saveSettings() {
         if (data.success) {
             formState.dirty = false;
             formState.rawDirty = false;
+            formState.revision = data.revision;
+            loadConfig();
             showSaveStatus('success', 'Success!', 'Your settings have been saved successfully');
         } else {
             showSaveStatus('error', 'Error', data.error || 'Failed to save settings');
@@ -959,6 +1007,7 @@ function importConfig() {
 
     const formData = new FormData();
     formData.append('yaml_content', yamlContent);
+    formData.set('revision', formState.revision);
 
     const importBtn = document.getElementById('importConfirmBtn');
     setButtonLoading(importBtn, true);

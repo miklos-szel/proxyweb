@@ -97,6 +97,21 @@ class TestMySQLServers(unittest.TestCase):
         self.assertIsNotNone(row, "inserted mysql_servers row not found on read-back")
         self.assertEqual(str(row["port"]), str(self.TEST_PORT))
 
+    def test_stale_browser_edits_are_rejected(self):
+        self.assertTrue(self._insert()["success"])
+        snapshot = self._fetch_row()
+        body = {"server": self.SERVER, "database": self.DATABASE, "table": self.TABLE,
+                "pkValues": snapshot, "matchOriginal": True, "columnNames": list(snapshot),
+                "data": {"weight": "15"}}
+        self.assertTrue(self.s.post_json("/api/update_row", body).json()["success"])
+        body["data"]["weight"] = "21"
+        for action in ("update_row", "delete_row"):
+            stale = self.s.session.post(
+                f"{BASE_URL}/api/{action}", json=body,
+                headers={"X-CSRF-Token": self.s.csrf_token}, timeout=10)
+            self.assertEqual(stale.status_code, 409, stale.text[:120])
+            self.assertEqual(str(self._fetch_row()["weight"]), "15")
+
     def test_update_mysql_server_weight(self):
         self.assertTrue(self._insert().get("success"))
         result = self.s.post_json("/api/update_row", {
