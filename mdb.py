@@ -49,6 +49,17 @@ MAX_PAGE_ROWS = min(MAX_ROWS, 1000)
 _autocommit_warned = set()
 
 
+def state_dir(create=True):
+    """Directory for mutable runtime state (login attempts, query history):
+    ``PROXYWEB_STATE_DIR``, else ``data/`` next to the code. Created private
+    (0700) unless ``create`` is false."""
+    directory = os.getenv("PROXYWEB_STATE_DIR",
+                          os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
+    if create:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+    return directory
+
+
 def atomic_write(path, content):
     """
     Write the given content to a file at `path` atomically.
@@ -297,6 +308,26 @@ _ENV_SERVER_DEFAULT_DSN = {
 }
 # Server names end up in URL paths and in env variable names.
 _ENV_SERVER_NAME_RE = re.compile(r'^[A-Za-z0-9_-]+$')
+# A name in config.yml also becomes a URL segment, a history file name, a
+# download file name and a YAML key, so it may not carry separators, quotes or
+# line breaks. Dots are allowed (hostname-like names) but not leading or doubled.
+SERVER_NAME_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}')
+# Top-level URL segments owned by ProxyWeb itself: /<server>/ must not shadow them.
+RESERVED_SERVER_NAMES = frozenset({'login', 'logout', 'settings', 'api', 'static', 'favicon.ico'})
+
+
+def check_server_name(name):
+    """Raise ConfigValidationError unless ``name`` is a usable server name."""
+    if not isinstance(name, str):
+        raise ConfigValidationError(
+            f"Server name {name!r} must be text: put it in quotes, e.g. \"{name}\"")
+    if not SERVER_NAME_RE.fullmatch(name) or '..' in name:
+        raise ConfigValidationError(
+            f"Invalid server name {name!r}: use up to 64 letters, digits, '_', '-' or '.', "
+            "starting with a letter, digit or '_'")
+    if name.lower() in RESERVED_SERVER_NAMES:
+        raise ConfigValidationError(
+            f"Server name {name!r} is reserved: it is a ProxyWeb page or path")
 # Invalid names already warned about; the list is re-read on every get_config().
 _env_server_names_warned = set()
 _env_bad_ports_warned = set()
@@ -310,7 +341,7 @@ def get_env_managed_servers():
         name = name.strip()
         if not name or name in names:
             continue
-        if not _ENV_SERVER_NAME_RE.match(name):
+        if not _ENV_SERVER_NAME_RE.match(name) or name.lower() in RESERVED_SERVER_NAMES:
             if name not in _env_server_names_warned:
                 _env_server_names_warned.add(name)
                 logging.warning("PROXYWEB_SERVERS: ignoring invalid server name %r", name)
@@ -449,24 +480,25 @@ def dict_to_yaml(data, indent=0, prev_key=None):
             if prev_key in subsection_breaks and key in subsection_breaks.get(prev_key, []):
                 yaml_str += "\n"
 
+            name = _yaml_key(key)
             if isinstance(value, list) and not value:
-                yaml_str += f"{indent_str}{key}: []\n"
+                yaml_str += f"{indent_str}{name}: []\n"
             elif isinstance(value, dict) and not value:
-                yaml_str += f"{indent_str}{key}: {{}}\n"
+                yaml_str += f"{indent_str}{name}: {{}}\n"
             elif isinstance(value, (dict, list)) and value:
-                yaml_str += f"{indent_str}{key}:\n"
+                yaml_str += f"{indent_str}{name}:\n"
                 yaml_str += dict_to_yaml(value, indent + 1, key)
             else:
-                yaml_str += f"{indent_str}{key}: {format_yaml_value(value)}\n"
+                yaml_str += f"{indent_str}{name}: {format_yaml_value(value)}\n"
     elif isinstance(data, list):
         for item in data:
             if isinstance(item, dict):
                 pairs = list(item.items())
                 if pairs:
                     first_key, first_val = pairs[0]
-                    yaml_str += f"{indent_str}- {first_key}: {format_yaml_value(first_val)}\n"
+                    yaml_str += f"{indent_str}- {_yaml_key(first_key)}: {format_yaml_value(first_val)}\n"
                     for key, val in pairs[1:]:
-                        yaml_str += f"{indent_str}  {key}: {format_yaml_value(val)}\n"
+                        yaml_str += f"{indent_str}  {_yaml_key(key)}: {format_yaml_value(val)}\n"
             else:
                 yaml_str += f"{indent_str}- {format_yaml_value(item)}\n"
     else:
@@ -492,6 +524,24 @@ def _yaml_double_quote(value):
 
 
 _YAML_RESERVED_WORDS = frozenset({'true', 'false', 'null', 'yes', 'no', 'on', 'off', '~'})
+
+
+def _reads_back_as_text(value):
+    """True when YAML reads the unquoted ``value`` back as that same string.
+
+    Numbers, octal/hex/sexagesimal forms and dates are not strings once
+    unquoted: a password ``0123`` would be saved as ``83`` and ``2024-01-05``
+    as a date, locking the admin out or breaking a DSN."""
+    try:
+        return yaml.safe_load(value) == value
+    except yaml.YAMLError:
+        return False
+
+
+def _yaml_key(key):
+    """A mapping key as YAML text; text keys that would not read back as
+    text (a server named ``123``) are quoted."""
+    return format_yaml_value(key) if isinstance(key, str) else str(key)
 
 
 def format_yaml_value(value):
@@ -526,7 +576,8 @@ def format_yaml_value(value):
         if (value != value.strip()
                 or value.startswith(('-', "'"))
                 or value.lower() in _YAML_RESERVED_WORDS
-                or any(char in value for char in special_chars)):
+                or any(char in value for char in special_chars)
+                or not _reads_back_as_text(value)):
             return _yaml_double_quote(value)
         return value
     if isinstance(value, list):
@@ -588,7 +639,7 @@ def validate_config_shape(cfg):
           - auth: 'admin_user', 'admin_password'
           - global: 'default_server'
           - flask: 'SECRET_KEY'
-          - servers: (must be a mapping)
+          - servers: (must be a mapping; names pass check_server_name)
           - misc: (must be a mapping)
     """
     if not isinstance(cfg, dict):
@@ -613,6 +664,8 @@ def validate_config_shape(cfg):
     # be supplied via PROXYWEB_OKTA_* env overrides instead of the file.
     if 'okta' in cfg['auth'] and not isinstance(cfg['auth']['okta'], dict):
         raise ConfigValidationError("Config section 'auth.okta' must be a mapping")
+    for name in cfg['servers']:
+        check_server_name(name)
     # misc category names become element ids and JS identifiers in the UI.
     for name in cfg['misc']:
         if not MISC_KEY_RE.fullmatch(str(name)):
@@ -1363,7 +1416,7 @@ def _list_config_tables(query_db, server, hide_tables):
         if table in ['sqlite_sequence']:
             continue
         # Only include ProxySQL configuration tables
-        if any(table.startswith(prefix) for prefix in ['mysql_', 'pgsql_', 'admin_', 'global_', 'scheduler', 'restapi']):
+        if any(table.startswith(prefix) for prefix in ['mysql_', 'pgsql_', 'admin_', 'global_', 'proxysql_', 'scheduler', 'restapi']):
             tables_to_diff.append(table)
     return tables_to_diff
 

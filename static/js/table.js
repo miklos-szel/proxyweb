@@ -1012,6 +1012,7 @@ function showNotification(message, type) {
     const notification = document.createElement('div');
     const alertClass = type === 'success' ? 'alert-success'
                      : type === 'info' ? 'alert-info'
+                     : type === 'warning' ? 'alert-warning'
                      : 'alert-danger';
     notification.className = `alert ${alertClass} notification-toast`;
     // Build via DOM nodes so server-returned text (which can include
@@ -1021,6 +1022,7 @@ function showNotification(message, type) {
     const icon = document.createElement('i');
     const iconName = type === 'success' ? 'check-circle'
                    : type === 'info' ? 'info-circle'
+                   : type === 'warning' ? 'exclamation-triangle'
                    : 'exclamation-circle';
     icon.className = `fas fa-${iconName} me-2`;
     const msgSpan = document.createElement('span');
@@ -1038,9 +1040,9 @@ function showNotification(message, type) {
     (region || document.body).appendChild(notification);
 
     // Different timeouts based on type:
-    // - error/danger (warnings): 5 seconds
-    // - success/info (notifications): 3 seconds
-    const timeout = (type === 'error' || type === 'danger') ? 5000 : 3000;
+    // - error/danger/warning: 5 seconds
+    // - success/info: 3 seconds
+    const timeout = (type === 'error' || type === 'danger' || type === 'warning') ? 5000 : 3000;
 
     setTimeout(() => {
         if (notification.parentElement) {

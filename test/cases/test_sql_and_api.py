@@ -608,6 +608,38 @@ class TestConfigDiffInactiveRows(ConfigDiffTestBase):
         )
 
 
+class TestConfigDiffProxysqlServers(ConfigDiffTestBase):
+    """ProxySQL Cluster nodes (proxysql_servers) are part of the config diff.
+
+    Bug guarded: ``_list_config_tables`` only matched mysql_/pgsql_/admin_/
+    global_/scheduler/restapi, so the proxysql_servers table was silently
+    never compared even though the diff has identity columns for it.
+    """
+
+    TABLE = "proxysql_servers"
+    NODE = "proxyweb-difftest-node"
+
+    def setUp(self):
+        self._login("mysql_servers")
+
+    def tearDown(self):
+        try:
+            self._run_sql(self.TABLE, f"DELETE FROM proxysql_servers WHERE hostname = '{self.NODE}'")
+        except Exception:
+            pass
+
+    def test_cluster_nodes_table_is_listed(self):
+        self._table_diff(self.TABLE)  # fails when the table is missing from the diff
+
+    def test_memory_only_cluster_node_is_reported(self):
+        """A node inserted in memory (never loaded to runtime) is real drift."""
+        self._run_sql(self.TABLE, f"INSERT INTO proxysql_servers (hostname, port, weight, comment) "
+                                  f"VALUES ('{self.NODE}', 6032, 0, 'proxyweb test')")
+        entry = self._table_diff(self.TABLE)
+        only_in_memory = [r.get("hostname") for r in self._memory_vs_runtime(entry, "only_in_memory")]
+        self.assertIn(self.NODE, only_in_memory)
+
+
 class TestConfigDiffNullDefaultSchema(ConfigDiffTestBase):
     """mysql_users.default_schema NULL (disk/memory) vs '' (runtime) is not drift.
 

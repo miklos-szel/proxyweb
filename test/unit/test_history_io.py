@@ -39,3 +39,47 @@ class TestQueryHistoryReadFailures(unittest.TestCase):
                 query_history.append_query_history(bad, 'SELECT 1')
                 self.assertEqual(query_history.load_query_history(bad), [])
             self.assertEqual(list(Path(directory).iterdir()), [])
+
+
+class TestHistoryFollowsStateDir(unittest.TestCase):
+    """Query history lived under ``data/history`` next to the code whatever
+    PROXYWEB_STATE_DIR said, so a relocated state directory (or a read-only
+    install with only that directory writable) broke saving history, and the
+    directory was created with default permissions instead of 0700."""
+
+    def test_history_is_stored_under_the_state_dir_privately(self):
+        import os
+        import stat
+        import query_history
+
+        with tempfile.TemporaryDirectory() as parent:
+            state = Path(parent) / 'state'
+            with patch.dict(os.environ, PROXYWEB_STATE_DIR=str(state)), patch.object(query_history, 'HISTORY_DIR', None):
+                query_history.append_query_history('srv', 'SELECT 1')
+                self.assertEqual(sorted(p.name for p in (state / 'history').iterdir()), ['srv.json', 'srv.lock'])
+                self.assertEqual(stat.S_IMODE((state / 'history').stat().st_mode), 0o700)
+                self.assertEqual([e['sql'] for e in query_history.load_query_history('srv')], ['SELECT 1'])
+                query_history.clear_query_history('srv')
+                self.assertEqual(query_history.load_query_history('srv'), [])
+                self.assertFalse((state / 'history' / 'srv.json').exists())
+
+    def test_default_location_is_data_history_next_to_the_code(self):
+        import os
+        import query_history
+
+        with patch.dict(os.environ, clear=False), patch.object(query_history, 'HISTORY_DIR', None):
+            os.environ.pop('PROXYWEB_STATE_DIR', None)
+            expected = Path(query_history.__file__).resolve().parent / 'data' / 'history'
+            self.assertEqual(Path(query_history._history_dir()).resolve(), expected)
+
+    def test_reading_never_creates_the_directory(self):
+        import os
+        import query_history
+
+        with tempfile.TemporaryDirectory() as parent:
+            state = Path(parent) / 'absent'
+            with patch.dict(os.environ, PROXYWEB_STATE_DIR=str(state)), patch.object(query_history, 'HISTORY_DIR', None):
+                self.assertEqual(query_history.load_query_history('srv'), [])
+                query_history.clear_query_history('srv')
+            self.assertFalse(state.exists())
+

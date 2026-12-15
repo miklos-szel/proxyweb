@@ -1,13 +1,25 @@
-"""Bounded, locked per-server SQL history (``data/history/<server>.json``)."""
+"""Bounded, locked per-server SQL history (``<state dir>/history/<server>.json``,
+the state dir being ``PROXYWEB_STATE_DIR`` or ``data/``)."""
 from datetime import datetime
 import fcntl
 import json
 import logging
 import os
 
-from mdb import atomic_write
+from mdb import atomic_write, state_dir
 
-HISTORY_DIR = os.path.join(os.path.dirname(__file__), 'data', 'history')
+# Tests point this at a temporary directory; None means <state dir>/history.
+HISTORY_DIR = None
+
+
+def _history_dir(create=False):
+    """The history directory; with ``create`` it exists and is private (0700).
+    It follows PROXYWEB_STATE_DIR, so a relocated (or read-only-install) state
+    directory holds the history too."""
+    directory = HISTORY_DIR or os.path.join(state_dir(create), 'history')
+    if create:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+    return directory
 
 
 def _valid_history_server(server):
@@ -30,7 +42,7 @@ HISTORY_MAX_ENTRIES = 1000
 
 
 def _history_path(server):
-    return os.path.join(HISTORY_DIR, f'{server}.json')
+    return os.path.join(_history_dir(), f'{server}.json')
 
 
 def _read_history_file(path, strict=False):
@@ -79,11 +91,11 @@ def append_query_history(server, sql, user='admin'):
     """
     if not _valid_history_server(server):
         return
-    os.makedirs(HISTORY_DIR, exist_ok=True)
+    directory = _history_dir(create=True)
     path = _history_path(server)
     entry = {"sql": sql, "timestamp": datetime.now().isoformat(), "user": user}
     # Closing the lock file releases the flock.
-    with open(os.path.join(HISTORY_DIR, f'{server}.lock'), 'a') as lock:
+    with open(os.path.join(directory, f'{server}.lock'), 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         history = _read_history_file(path, strict=True)
         history.append(entry)
@@ -118,16 +130,17 @@ def clear_query_history(server):
     Validates the provided server name; if valid and a history file exists for that server, deletes the file. If the server name is invalid or no history file exists, no action is taken.
 
     Parameters:
-        server (str): Server identifier used to locate the history file (filename is "<server>.json" in HISTORY_DIR).
+        server (str): Server identifier used to locate the history file (filename is "<server>.json" in the history directory).
     """
     if not _valid_history_server(server):
         return
-    if not os.path.isdir(HISTORY_DIR):
+    directory = _history_dir()
+    if not os.path.isdir(directory):
         return
     path = _history_path(server)
     # Same lock as append_query_history, or an append that had already read
     # the file would write the old history back after the clear.
-    with open(os.path.join(HISTORY_DIR, f'{server}.lock'), 'a') as lock:
+    with open(os.path.join(directory, f'{server}.lock'), 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if os.path.exists(path):
             os.remove(path)

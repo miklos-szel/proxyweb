@@ -10,8 +10,9 @@ WorkingDirectory=/usr/local/proxyweb
 Environment=WEBSERVER_PORT=5000
 Environment=WEBSERVER_WORKERS=2
 Environment=WEBSERVER_THREADS=2
+Environment=WEBSERVER_TIMEOUT=90
 EnvironmentFile=-/usr/local/proxyweb/.env
-ExecStart=/usr/local/proxyweb/bin/gunicorn --no-control-socket -b 0.0.0.0:${WEBSERVER_PORT} -w ${WEBSERVER_WORKERS} --threads ${WEBSERVER_THREADS} wsgi:app
+ExecStart=/usr/local/proxyweb/bin/gunicorn --no-control-socket -b 0.0.0.0:${WEBSERVER_PORT} -w ${WEBSERVER_WORKERS} --threads ${WEBSERVER_THREADS} --timeout ${WEBSERVER_TIMEOUT} --graceful-timeout 30 wsgi:app
 Restart=on-failure
 RestartSec=5
 UMask=0077

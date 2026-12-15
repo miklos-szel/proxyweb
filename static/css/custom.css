@@ -322,6 +322,12 @@ body {
     color: #4a6673;
 }
 
+/* Scoped to toasts: show_table_info.html uses .alert-warning on its own box. */
+.notification-toast.alert-warning {
+    background-color: #fbf1d6;
+    color: #6b5314;
+}
+
 .navbar-text {
     font-weight: 600;
     font-size: 1rem;

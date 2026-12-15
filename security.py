@@ -66,10 +66,7 @@ def session_valid(cfg):
 
 
 def _state_dir():
-    directory = os.getenv("PROXYWEB_STATE_DIR",
-                          os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
-    os.makedirs(directory, mode=0o700, exist_ok=True)
-    return directory
+    return mdb.state_dir()
 
 
 def _read_attempts(path):
@@ -90,25 +87,45 @@ def _read_attempts(path):
             and all(isinstance(v, int) for v in entry)}
 
 
-def login_allowed():
-    """Fixed-window limit per source address, shared by every worker through a
-    flock-guarded JSON file in the state directory (PROXYWEB_STATE_DIR)."""
-    limit = positive_int("LOGIN_ATTEMPTS", 10)
-    window = positive_int("LOGIN_WINDOW", 60)
-    now = int(time.time())
+def _attempts_file():
     directory = _state_dir()
-    path = os.path.join(directory, "login_attempts.json")
+    return (os.path.join(directory, "login_attempts.json"),
+            os.path.join(directory, "login_attempts.lock"))
+
+
+def login_allowed():
+    """Abort with 429 while this source address is over the failed-sign-in
+    limit (fixed window, shared by every worker through a flock-guarded JSON
+    file in the state directory). Read-only: a blocked request costs no write,
+    so a flood of blocked attempts cannot turn into disk I/O."""
+    limit = positive_int("LOGIN_ATTEMPTS", 10)
+    now = int(time.time())
+    path, lock_path = _attempts_file()
     ip = request.remote_addr or "unknown"
     # Closing the lock file releases the flock.
-    with open(os.path.join(directory, "login_attempts.lock"), "a") as lock:
+    with open(lock_path, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        expires, count = _read_attempts(path).get(ip, [0, 0])
+    if expires > now and count >= limit:
+        abort(429, description="Too many sign-in attempts. Try again shortly.",
+              retry_after=expires - now)
+
+
+def login_failed():
+    """Count one rejected password attempt for this source address. Successful
+    sign-ins are not counted, so users behind one shared address cannot lock
+    each other out; a success does not reset the count either, or whoever
+    holds one valid account could guess the other's password indefinitely."""
+    window = positive_int("LOGIN_WINDOW", 60)
+    now = int(time.time())
+    path, lock_path = _attempts_file()
+    ip = request.remote_addr or "unknown"
+    with open(lock_path, "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         attempts = {k: v for k, v in _read_attempts(path).items() if v[0] > now}
         expires, count = attempts.get(ip, [now + window, 0])
         attempts[ip] = [expires, count + 1]
         mdb.atomic_write(path, json.dumps(attempts))
-    if count + 1 > limit:
-        abort(429, description="Too many sign-in attempts. Try again shortly.",
-              retry_after=expires - now)
 
 
 def can_write(server):

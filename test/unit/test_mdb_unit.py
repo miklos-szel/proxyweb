@@ -45,6 +45,30 @@ class TestFormatYamlValue(unittest.TestCase):
         self.assertIs(self._roundtrip(False), False)
         self.assertEqual(self._roundtrip(6032), 6032)
 
+    def test_numeric_and_date_looking_strings_stay_strings(self):
+        """A password such as 0123 was written unquoted, so YAML read it back as
+        the number 83 (octal) and the admin could no longer sign in. Anything
+        YAML would not read back as the same text must be quoted."""
+        for text in ("0123", "1.00", "12345", "007", "2024-01-05", "0x1F", "1_000",
+                     "+5", ".5", "1e3", "0o17", "1:30", "12:30:45", "1,5", ".inf", "-.inf"):
+            with self.subTest(text=text):
+                res = self._roundtrip(text)
+                self.assertIsInstance(res, str)
+                self.assertEqual(res, text)
+
+    def test_plain_text_is_not_quoted_needlessly(self):
+        for text in ("radmin", "proxysql_mysql", "Secret-Pass_9", "main", "10.0.0.5", "a1"):
+            with self.subTest(text=text):
+                self.assertEqual(mdb.format_yaml_value(text), text)
+
+    def test_numeric_text_keys_stay_text(self):
+        """dict_to_yaml wrote a server named 123 as the bare key ``123:``, which
+        YAML reads back as an integer."""
+        cfg = {"servers": {"123": {"dsn": [{"host": "h", "passwd": "0123", "port": 6032}]}}}
+        back = yaml.safe_load(mdb.dict_to_yaml(cfg))
+        self.assertEqual(back, cfg)
+        self.assertIsInstance(back["servers"]["123"]["dsn"][0]["port"], int)
+
 
 class TestParseColumnDefinition(unittest.TestCase):
     """CREATE TABLE column parser handles ProxySQL types, defaults, and CHECKs."""
@@ -95,6 +119,18 @@ class TestFormDataToYaml(unittest.TestCase):
         self.assertEqual(cfg["global"]["config_diff_skip_variable"], ["mysql-server_capabilities"])
         self.assertIsInstance(cfg["servers"]["srv1"]["dsn"][0]["port"], int)
         self.assertIsInstance(cfg["flask"]["SEND_FILE_MAX_AGE_DEFAULT"], int)
+
+    def test_numeric_looking_secrets_survive_a_settings_save(self):
+        form = self._base_form()
+        form.update({"auth_admin_password": "0123", "auth_readonly_user": "readonly",
+                     "auth_readonly_password": "2024-01-05", "server_0_dsn_0_passwd": "12345",
+                     "flask_SECRET_KEY": "1" * 32})
+        cfg = yaml.safe_load(mdb.form_data_to_yaml(form))
+        self.assertEqual(cfg["auth"]["admin_password"], "0123")
+        self.assertEqual(cfg["auth"]["readonly_password"], "2024-01-05")
+        self.assertEqual(cfg["servers"]["srv1"]["dsn"][0]["passwd"], "12345")
+        self.assertEqual(cfg["flask"]["SECRET_KEY"], "1" * 32)
+        self.assertEqual(cfg["servers"]["srv1"]["dsn"][0]["port"], 6032)  # still an int
 
     def test_updates_skip_vars_in_numeric_order_when_submitted(self):
         form = self._base_form()
@@ -171,6 +207,57 @@ class TestConfigDiffHelpers(unittest.TestCase):
         self.assertFalse(has_diffs)
         self.assertEqual(diffs["memory_vs_runtime"]["only_in_memory"], [])
         self.assertEqual(diffs["memory_vs_runtime"]["only_in_runtime"], [])
+
+
+    def test_proxysql_cluster_nodes_table_is_diffed(self):
+        """_list_config_tables matched mysql_/pgsql_/admin_/global_/scheduler/
+        restapi only, so proxysql_servers (ProxySQL Cluster nodes) was never
+        compared although the diff knows its identity columns."""
+        names = ["mysql_servers", "runtime_mysql_servers", "proxysql_servers",
+                 "runtime_proxysql_servers", "scheduler", "stats_mysql_global", "sqlite_sequence"]
+        cur = MagicMock()
+        cur.fetchall.return_value = [(n,) for n in names]
+        query_db = {"cnf": {"servers": {"s": {"conn": MagicMock(), "cur": cur}}}}
+        tables = mdb._list_config_tables(query_db, "s", [])
+        self.assertIn("proxysql_servers", tables)
+        self.assertEqual(sorted(tables), ["mysql_servers", "proxysql_servers", "scheduler"])
+
+
+class TestServerNameValidation(unittest.TestCase):
+    """A server name is a URL segment, a history file name, a download file name
+    and a YAML key, and /settings/ or /login/ must not be shadowed by it."""
+
+    def _cfg(self, *names):
+        cfg = yaml.safe_load(open("test/config/config.yml"))
+        cfg["servers"] = {name: {"dsn": [{"host": "h"}]} for name in names}
+        return cfg
+
+    def test_ordinary_names_are_accepted(self):
+        for name in ("proxysql", "proxysql_mysql", "prod-1", "10.0.0.5", "db.example.com", "_x", "9lives", "a" * 64):
+            with self.subTest(name=name):
+                mdb.validate_config_shape(self._cfg(name))
+
+    def test_unsafe_or_reserved_names_are_rejected(self):
+        bad = ["", "a b", "a/b", 'a"b', "a\nb", "a\r\nSet-Cookie: x=1", "a:b", "a#b", "a%2Fb", "../x", "a..b",
+               ".hidden", "-lead", "a?b", "naïve", "a" * 65,
+               "settings", "Settings", "login", "logout", "api", "static", "favicon.ico"]
+        for name in bad:
+            with self.subTest(name=name):
+                with self.assertRaises(mdb.ConfigValidationError):
+                    mdb.validate_config_shape(self._cfg(name))
+
+    def test_unquoted_numeric_name_asks_for_quotes(self):
+        with self.assertRaisesRegex(mdb.ConfigValidationError, "quotes"):
+            mdb.validate_config_shape(self._cfg(123))
+
+    def test_raw_yaml_with_a_reserved_server_name_is_rejected(self):
+        text = open("test/config/config.yml").read().replace("proxysql_postgres:", "settings:")
+        with self.assertRaisesRegex(mdb.ConfigValidationError, "reserved"):
+            mdb.validate_config(text)
+
+    def test_env_servers_use_the_same_reserved_names(self):
+        with patch.dict("os.environ", {"PROXYWEB_SERVERS": "good,settings,api"}):
+            self.assertEqual(mdb.get_env_managed_servers(), ["good"])
 
 
 class TestMysqlCliMissingBinary(unittest.TestCase):

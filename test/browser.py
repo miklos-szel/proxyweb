@@ -287,6 +287,30 @@ def regressions(browser):
         d.innerHTML = `<button onclick="window.__arg = (${jsArg(probe)})">b</button>`;
         d.firstChild.click(); return [window.__xss || null, window.__arg]; }""", probe)
     assert result == [None, probe], result
+
+    # Saving skip variables with no revision loaded (the diff failed or has not
+    # finished) must send no If-Match: the text "undefined" was a spurious 409.
+    sent = []
+    def record_save(route):
+        sent.append(route.request.headers)
+        route.fulfill(json={'success': True})
+    page.route('**/api/update_config_skip_variables', record_save)
+    page.evaluate("window.configRevision = undefined; persistSkipVariables(['probe'], 'probe saved')")
+    page.wait_for_function('window.configDiffSkipVariables && window.configDiffSkipVariables.includes("probe")')
+    page.evaluate("window.configRevision = 'rev-1'; persistSkipVariables(['probe'], 'probe saved')")
+    page.wait_for_function('window.configRevision === "rev-1"')
+    page.wait_for_timeout(300)
+    page.unroute('**/api/update_config_skip_variables')
+    assert 'if-match' not in sent[0], sent[0]
+    assert sent[1].get('if-match') == 'rev-1', sent[1]
+
+    # A warning toast is amber, not the red of an error, and readable.
+    page.evaluate("showNotification('Heads up', 'warning'); showNotification('Failed', 'error')")
+    expect(page.locator('.notification-toast.alert-warning')).to_have_count(1)
+    background = lambda kind: page.locator(f'.notification-toast.alert-{kind}').last.evaluate(
+        'e => getComputedStyle(e).backgroundColor')
+    assert background('warning') != background('danger'), 'warning toast looks like an error'
+    findings.extend(audit(page, 'regressions light toasts', include=[['#toast-region']]))
     ctx.close()
 
     # Settings: Test Connection looks up the stored password under the saved
@@ -303,6 +327,22 @@ def regressions(browser):
     assert request.value.post_data_json['server'] == original, request.value.post_data_json
     page.goto(URL + '/settings/edit/')   # discard the rename
     page.wait_for_selector('#server_0_name', state='attached')
+
+    # Import with no revision loaded sends none: the text "null" was a spurious
+    # 409 on exactly the page used to replace a broken file.
+    bodies = []
+    def record_import(route):
+        bodies.append(route.request.post_data or '')
+        route.fulfill(json={'success': False, 'error': 'probe'})
+    page.route('**/settings/import/', record_import)
+    page.evaluate("document.getElementById('importYamlContent').value = 'a: 1'")
+    page.evaluate("formState.revision = null; importConfig()")
+    page.wait_for_function('document.querySelectorAll("#importConfirmBtn[disabled]").length === 0')
+    page.evaluate("formState.revision = 'rev-1'; importConfig()")
+    page.wait_for_timeout(500)
+    page.unroute('**/settings/import/')
+    assert 'name="revision"' not in bodies[0], bodies[0]
+    assert 'name="revision"' in bodies[1] and 'rev-1' in bodies[1], bodies[1]
 
     # A backup preview arriving after the user typed must not replace the text.
     page.click('#btn-raw-yaml')
@@ -348,6 +388,10 @@ def regressions(browser):
     page.evaluate('showSkipVariablesModal()')
     page.wait_for_selector('#skip-variables-modal')
     findings.extend(audit(page, 'regressions dark skip-variables modal'))
+    page.evaluate('closeSkipVariablesModal()')
+    page.evaluate("showNotification('Heads up', 'warning')")
+    expect(page.locator('.notification-toast.alert-warning')).to_have_count(1)
+    findings.extend(audit(page, 'regressions dark warning toast', include=[['#toast-region']]))
     ctx.close()
 
     # Phones: the submenu stays inside its menu (the mobile CSS lays it out).

@@ -935,3 +935,118 @@ class TestCustomQuickQueryCategories(unittest.TestCase):
         self.assertEqual(resp.status_code, 400)
         self.assertNotIn("alert(1)", self.s.get(f"/{SERVER}/main/mysql_servers/").text)
 
+
+class TestNumericPasswordSavedAsText(unittest.TestCase):
+    """A numeric-looking password must survive a save from the settings editor.
+
+    Bug guarded: format_yaml_value wrote ``0123`` unquoted, YAML read it back as
+    the octal number 83 (``1.00`` as 1.0, ``2024-01-05`` as a date), so a DSN or
+    admin password silently changed on the next save and sign-in broke.
+    """
+
+    PASSWORDS = ("0123", "1.00", "12345", "2024-01-05")
+
+    def setUp(self):
+        self.s = ProxyWebSession()
+        self.s.login()
+        self._original_yaml = self.s.get("/settings/export/").json()["yaml"]
+
+    def tearDown(self):
+        self.s.session.post(f"{BASE_URL}/settings/save/",
+                            data={"settings": self._original_yaml, "_csrf_token": self.s.csrf_token}, timeout=10)
+
+    def test_dsn_password_round_trips_through_ui_save(self):
+        for password in self.PASSWORDS:
+            with self.subTest(password=password):
+                resp = self.s.post_form("/settings/ui_save/", {
+                    "global_default_server": "numpw_srv", "server_count": "1",
+                    "server_0_name": "numpw_srv", "server_0_dsn_count": "1",
+                    "server_0_dsn_0_host": "proxysql2", "server_0_dsn_0_user": "radmin",
+                    "server_0_dsn_0_passwd": password, "server_0_dsn_0_port": "6032",
+                    "server_0_dsn_0_db": "main",
+                    "auth_admin_user": USERNAME, "auth_admin_password": PASSWORD,
+                    "flask_SECRET_KEY": "",
+                })
+                self.assertTrue(resp.json().get("success"), resp.text)
+                saved = yaml.safe_load(self.s.get("/settings/export/").json()["yaml"])
+                dsn = saved["servers"]["numpw_srv"]["dsn"][0]
+                self.assertEqual(dsn["passwd"], password)
+                self.assertIsInstance(dsn["passwd"], str)
+                self.assertEqual(dsn["port"], 6032)  # ports stay numbers
+
+
+class TestServerNameValidation(unittest.TestCase):
+    """Server names are validated when the configuration is saved.
+
+    Bug guarded: any name was accepted, so a server called ``settings`` clashed
+    with the /settings/ pages and names with quotes or line breaks reached the
+    Content-Disposition header, the history file name and the YAML.
+    """
+
+    def setUp(self):
+        self.s = ProxyWebSession()
+        self.s.login()
+        self._original_yaml = self.s.get("/settings/export/").json()["yaml"]
+
+    def tearDown(self):
+        self.s.session.post(f"{BASE_URL}/settings/save/",
+                            data={"settings": self._original_yaml, "_csrf_token": self.s.csrf_token}, timeout=10)
+
+    def _save_raw(self, cfg):
+        return self.s.session.post(f"{BASE_URL}/settings/save/", timeout=10, data={
+            "settings": yaml.safe_dump(cfg, default_flow_style=False), "_csrf_token": self.s.csrf_token})
+
+    def _saved_servers(self):
+        return yaml.safe_load(self.s.get("/settings/export/").json()["yaml"])["servers"]
+
+    def test_reserved_name_is_rejected_and_settings_stay_reachable(self):
+        for name in ("settings", "login", "api", "static"):
+            with self.subTest(name=name):
+                cfg = yaml.safe_load(self._original_yaml)
+                cfg["servers"][name] = cfg["servers"][SERVER]
+                resp = self._save_raw(cfg)
+                self.assertEqual(resp.status_code, 400)
+                self.assertIn("reserved", resp.text)
+                self.assertNotIn(name, self._saved_servers())
+                self.assertEqual(self.s.get("/settings/edit/").status_code, 200)
+
+    def test_unsafe_names_are_rejected_by_both_editors(self):
+        for name in ('a b', 'a"b', "a\r\nSet-Cookie: x=1", "../x", "a/b"):
+            with self.subTest(name=name):
+                cfg = yaml.safe_load(self._original_yaml)
+                cfg["servers"][name] = cfg["servers"][SERVER]
+                self.assertEqual(self._save_raw(cfg).status_code, 400)
+                # session.post, not post_form: that helper raises on the 400 expected here.
+                resp = self.s.session.post(f"{BASE_URL}/settings/ui_save/", timeout=10, data={
+                    "_csrf_token": self.s.csrf_token,
+                    "global_default_server": name, "server_count": "1",
+                    "server_0_name": name, "server_0_dsn_count": "1",
+                    "server_0_dsn_0_host": "proxysql2", "server_0_dsn_0_user": "radmin",
+                    "server_0_dsn_0_passwd": "radmin", "server_0_dsn_0_port": "6032",
+                    "server_0_dsn_0_db": "main",
+                    "auth_admin_user": USERNAME, "auth_admin_password": PASSWORD,
+                    "flask_SECRET_KEY": "",
+                })
+                self.assertEqual(resp.status_code, 400, resp.text)
+                self.assertFalse(resp.json().get("success"))
+                self.assertNotIn(name, self._saved_servers())
+
+    def test_hostname_like_and_numeric_names_are_still_accepted(self):
+        cfg = yaml.safe_load(self._original_yaml)
+        cfg["servers"]["pg.example-2"] = cfg["servers"][PG_SERVER]
+        cfg["servers"]["10.0.0.5"] = cfg["servers"][PG_SERVER]
+        self.assertEqual(self._save_raw(cfg).status_code, 200)
+        self.assertIn("pg.example-2", self._saved_servers())
+        # A numeric name added in the structured editor is quoted, so it stays text.
+        resp = self.s.post_form("/settings/ui_save/", {
+            "global_default_server": "123", "server_count": "1",
+            "server_0_name": "123", "server_0_dsn_count": "1",
+            "server_0_dsn_0_host": "proxysql2", "server_0_dsn_0_user": "radmin",
+            "server_0_dsn_0_passwd": "radmin", "server_0_dsn_0_port": "6032",
+            "server_0_dsn_0_db": "main",
+            "auth_admin_user": USERNAME, "auth_admin_password": PASSWORD,
+            "flask_SECRET_KEY": "",
+        })
+        self.assertTrue(resp.json().get("success"), resp.text)
+        self.assertIn("123", self._saved_servers())
+

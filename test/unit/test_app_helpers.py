@@ -4,6 +4,7 @@ import unittest
 
 import tempfile
 import os
+from pathlib import Path as _Path
 from unittest.mock import patch
 
 with patch.dict(os.environ, PROXYWEB_SECRET_KEY="test-key-" * 5, PROXYWEB_ADMIN_PASSWORD="test-pass"):
@@ -131,7 +132,57 @@ class TestFlaskRouteGuards(unittest.TestCase):
         with open(path) as f:
             stored = json.load(f)
         self.assertNotIn('10.0.0.9', stored)
-        self.assertEqual(stored['127.0.0.1'][1], 3)
+        # The blocked third attempt is refused without being recorded.
+        self.assertEqual(stored['127.0.0.1'][1], 2)
+
+    def _post_login(self, client, username='x', password='y'):
+        client.get('/login')
+        with client.session_transaction() as sess:
+            token = sess['csrf_token']
+        return client.post('/login', data={'_csrf_token': token, 'username': username, 'password': password})
+
+    def test_blocked_login_attempts_cost_no_disk_write(self):
+        """Every refused POST /login still rewrote the attempts file (two fsyncs
+        under a global lock), so a flood of blocked requests became disk I/O."""
+        with patch.dict(os.environ, PROXYWEB_LOGIN_ATTEMPTS='2'):
+            self.assertEqual(self._post_login(self.client).status_code, 200)
+            self.assertEqual(self._post_login(self.client).status_code, 200)
+            with patch.object(proxyweb_app.mdb, 'atomic_write') as write:
+                for _ in range(5):
+                    self.assertEqual(self._post_login(self.client).status_code, 429)
+            write.assert_not_called()
+
+    def test_successful_logins_do_not_use_up_the_limit(self):
+        """Every attempt was counted, so users signing in correctly from one
+        shared address (an office NAT) were locked out after ten logins. Only
+        rejected passwords count; a success neither counts nor resets them."""
+        import json
+        state = os.environ['PROXYWEB_STATE_DIR']
+        with patch.dict(os.environ, PROXYWEB_LOGIN_ATTEMPTS='2'):
+            for _ in range(6):
+                other = proxyweb_app.app.test_client()
+                resp = self._post_login(other, 'admin', 'test-pass')
+                self.assertEqual(resp.status_code, 302, resp.data[:200])
+            self.assertEqual(self._post_login(self.client).status_code, 200)  # 1st failure
+            self.assertEqual(self._post_login(proxyweb_app.app.test_client(), 'admin', 'test-pass').status_code, 302)
+            self.assertEqual(self._post_login(self.client).status_code, 200)  # 2nd failure
+            # A success in between does not give the failures back.
+            self.assertEqual(self._post_login(proxyweb_app.app.test_client(), 'admin', 'test-pass').status_code, 429)
+            self.assertEqual(self._post_login(self.client).status_code, 429)
+        with open(os.path.join(state, 'login_attempts.json')) as f:
+            self.assertEqual(json.load(f)['127.0.0.1'][1], 2)
+
+    def test_posts_with_local_login_disabled_are_not_counted(self):
+        """With local login disabled no password is ever checked, so such posts
+        cannot be guesses and must not use up the limit."""
+        cfg = proxyweb_app.mdb.get_config()
+        cfg['auth']['okta'] = {'enabled': True, 'issuer': 'https://idp.example', 'client_id': 'c',
+                               'client_secret': 's', 'disable_local_login': True}
+        with patch.dict(os.environ, PROXYWEB_LOGIN_ATTEMPTS='1'), \
+                patch.object(proxyweb_app, '_get_request_config', return_value=cfg):
+            for _ in range(4):
+                self.assertEqual(self._post_login(self.client).status_code, 200)
+        self.assertFalse(os.path.exists(os.path.join(os.environ['PROXYWEB_STATE_DIR'], 'login_attempts.json')))
 
     def test_corrupt_login_attempt_file_does_not_block_login(self):
         state = os.environ['PROXYWEB_STATE_DIR']
@@ -338,6 +389,62 @@ class TestFlaskRouteGuards(unittest.TestCase):
             self.assertNotIn(b'\r', data)
             self.assertIn(b'\n', data)
 
+    def _config_file_with(self, **changes):
+        """A temporary copy of the test config with top-level sections replaced."""
+        import pathlib
+        import yaml
+        directory = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = yaml.safe_load(pathlib.Path('test/config/config.yml').read_text())
+        cfg.update(changes)
+        path = directory / 'config.yml'
+        path.write_text(yaml.safe_dump(cfg))
+        return path
+
+    def test_empty_servers_block_does_not_crash_the_settings_editor(self):
+        """A ``servers:`` (or server, or ``dsn:``) block left empty in the file
+        parses as None; masked() and preserve_secrets() called .values()/.get()
+        on it, so the settings form could not load or save and the file could
+        not be repaired there."""
+        import config_store
+        for servers in (None, {'s': None}, {'s': {'dsn': None}}, {'s': {'dsn': [None]}}):
+            with self.subTest(servers=servers):
+                path = self._config_file_with(servers=servers)
+                with patch.object(proxyweb_app, 'config', str(path)):
+                    self._admin_session(proxyweb_app.mdb.get_config(str(path)))
+                    body = self.client.get('/settings/load_ui/').get_json()
+                    self.assertTrue(body['success'], body)
+                    form = {'server_0_name': 's', 'server_0_dsn_0_host': 'h'}
+                    config_store.preserve_secrets(form, proxyweb_app.mdb.get_config(str(path), apply_env=False))
+                    with patch.object(proxyweb_app.mdb, 'test_server_connection',
+                                      return_value={'success': True}) as test:
+                        resp = self.client.post('/settings/test_connection/',
+                                                json={'server': 's', 'host': 'h', 'port': '6032'},
+                                                headers={'X-CSRF-Token': 't'})
+                        self.assertEqual(resp.status_code, 200, resp.data[:200])
+                        test.assert_called_once()
+
+    def test_reserved_or_unsafe_server_name_is_rejected_on_save(self):
+        """A server named ``settings`` was saved and then shadowed (or was
+        shadowed by) the /settings/ pages; a name with a quote or a line break
+        reached a Content-Disposition header and the YAML."""
+        import yaml
+        path = self._config_file_with()
+        original = path.read_text()
+        cfg = yaml.safe_load(original)
+        dsn = cfg['servers']['proxysql_mysql']
+
+        def save(name):
+            text = yaml.safe_dump({**cfg, 'servers': {name: dsn}})
+            return self.client.post('/settings/save/', data={'settings': text, '_csrf_token': 't'})
+
+        with patch.object(proxyweb_app, 'config', str(path)):
+            self._admin_session(proxyweb_app.mdb.get_config(str(path)))
+            for name in ('settings', 'login', 'api', 'a b', 'a"b', 'a\nb'):
+                with self.subTest(name=name):
+                    self.assertEqual(save(name).status_code, 400)
+                    self.assertEqual(path.read_text(), original)
+            self.assertEqual(save('pg.example-2').status_code, 200)
+
     def test_masking_and_revision_guard(self):
         from pathlib import Path
         import config_store
@@ -379,12 +486,16 @@ class TestFlaskRouteGuards(unittest.TestCase):
 
 class TestEntrypoint(unittest.TestCase):
     """misc/entry.sh must never start Gunicorn with the public placeholder
-    signing key (quoted or not, writable config or not), and must record the
-    port it binds for the healthcheck."""
+    signing key (quoted or not, writable config or not), must record the
+    port it binds for the healthcheck in the private state directory, and must
+    give workers more time than the longest request."""
 
     PLACEHOLDER = '12345678901234567890'
 
     def run_entry(self, config_text, env=None, writable=True):
+        """Run entry.sh with gunicorn replaced by an echo of its arguments;
+        returns the effective signing key. ``self.args`` / ``self.state`` hold
+        the gunicorn arguments and the stand-in for /app/data."""
         import pathlib
         import stat
         import subprocess
@@ -395,18 +506,22 @@ class TestEntrypoint(unittest.TestCase):
             cfg.chmod(stat.S_IRUSR)
         envfile = directory / '.env'
         envfile.write_text('WEBSERVER_PORT=5055\n')
+        self.state = directory / 'app-data'  # never the real /app/data of a container running the tests
         script = pathlib.Path('misc/entry.sh').read_text()
         script = script.replace('CONFIG="/app/config/config.yml"', f'CONFIG="{cfg}"')
-        lines = [l for l in script.splitlines() if '--threads' not in l]
-        script = '\n'.join('echo "KEY=${PROXYWEB_SECRET_KEY:-}"; exit 0' if l.startswith('exec gunicorn') else l
-                           for l in lines)
+        script = script.replace('/app/data', str(self.state))
+        script = script.replace('exec gunicorn', 'echo "KEY=${PROXYWEB_SECRET_KEY:-}"; printf "ARG=%s\\n"')
         out = subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=20,
                              env={'PATH': os.environ['PATH'], 'PROXYWEB_ENV_FILE': str(envfile), **(env or {})})
         self.assertEqual(out.returncode, 0, out.stderr)
+        self.args = [l[4:] for l in out.stdout.splitlines() if l.startswith('ARG=')]
         key = [l[4:] for l in out.stdout.splitlines() if l.startswith('KEY=')][-1]
         file_key = [l.split(':', 1)[1].strip().strip('"\'') for l in cfg.read_text().splitlines()
                     if 'SECRET_KEY:' in l][0]
         return key or file_key
+
+    def option(self, name):
+        return self.args[self.args.index(name) + 1]
 
     def test_placeholder_never_in_effect(self):
         for value in (self.PLACEHOLDER, f'"{self.PLACEHOLDER}"', f"'{self.PLACEHOLDER}'"):
@@ -422,9 +537,100 @@ class TestEntrypoint(unittest.TestCase):
                                         env={'PROXYWEB_SECRET_KEY': key}), key)
 
     def test_port_from_env_file_is_recorded_for_the_healthcheck(self):
-        import pathlib
+        """The port went to a fixed path in the shared /tmp (a planted symlink
+        there was followed). It is now written into the private state dir."""
+        import stat
         self.run_entry('flask:\n  SECRET_KEY: ' + 'r' * 40 + '\n')
-        self.assertEqual(pathlib.Path('/tmp/proxyweb.port').read_text().strip(), '5055')
+        port_file = self.state / 'proxyweb.port'
+        self.assertEqual(port_file.read_text().strip(), '5055')
+        self.assertEqual(stat.S_IMODE(port_file.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700)
+        self.assertEqual([f.name for f in self.state.iterdir()], ['proxyweb.port'])  # no temp leftovers
+        self.assertNotIn('/tmp/proxyweb.port', open('misc/entry.sh').read())
+
+    def test_port_is_also_recorded_in_a_custom_state_dir(self):
+        custom = _Path(self.enterContext(tempfile.TemporaryDirectory())) / 'state'
+        self.run_entry('flask:\n  SECRET_KEY: ' + 'r' * 40 + '\n', env={'PROXYWEB_STATE_DIR': str(custom)})
+        self.assertEqual((custom / 'proxyweb.port').read_text().strip(), '5055')
+        self.assertEqual((self.state / 'proxyweb.port').read_text().strip(), '5055')  # where the healthcheck falls back
+
+    def test_port_file_never_follows_a_planted_symlink(self):
+        import pathlib
+        victim = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())) / 'victim'
+        victim.write_text('precious')
+        state = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (state / 'proxyweb.port').symlink_to(victim)
+        self.run_entry('flask:\n  SECRET_KEY: ' + 'r' * 40 + '\n', env={'PROXYWEB_STATE_DIR': str(state)})
+        self.assertEqual(victim.read_text(), 'precious')
+        self.assertFalse((state / 'proxyweb.port').is_symlink())
+        self.assertEqual((state / 'proxyweb.port').read_text().strip(), '5055')
+
+    def test_unwritable_state_dir_still_starts_and_leaves_no_empty_file(self):
+        import pathlib
+        if os.geteuid() == 0:
+            self.skipTest('root ignores directory permissions')
+        locked = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        locked.chmod(0o500)
+        try:
+            self.run_entry('flask:\n  SECRET_KEY: ' + 'r' * 40 + '\n', env={'PROXYWEB_STATE_DIR': str(locked)})
+        finally:
+            locked.chmod(0o700)
+        self.assertEqual(list(locked.iterdir()), [])
+
+    def healthcheck_port(self, env, fallback_dir):
+        """Port the HEALTHCHECK would probe: its python code with the request
+        replaced by a print and /app/data replaced by ``fallback_dir`` (the
+        real one holds the port of the container running these tests)."""
+        import pathlib
+        import re as _re
+        import subprocess
+        import sys
+        code = _re.search(r'HEALTHCHECK .*? CMD python -c "(.*)"$',
+                          pathlib.Path('Dockerfile').read_text(), _re.M).group(1)
+        code = _re.sub(r"urllib\.request\.urlopen\(.*\)$", "print(port)", code)
+        code = code.replace('/app/data', str(fallback_dir))
+        self.assertIn('print(port)', code)
+        out = subprocess.run([sys.executable, '-I', '-c', code], capture_output=True, text=True, timeout=20,
+                             env={'PATH': os.environ['PATH'], **env})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout.strip()
+
+    def test_healthcheck_reads_the_recorded_port_and_survives_an_empty_file(self):
+        """An empty port file (a write that failed half-way) made the
+        healthcheck probe ``http://127.0.0.1:/login`` forever."""
+        import pathlib
+        state = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        default = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = {'PROXYWEB_STATE_DIR': str(state), 'WEBSERVER_PORT': '6000'}
+        self.assertEqual(self.healthcheck_port(env, default), '6000')   # no file yet
+        (state / 'proxyweb.port').write_text('')
+        self.assertEqual(self.healthcheck_port(env, default), '6000')   # empty file
+        (state / 'proxyweb.port').write_text('5055\n')
+        self.assertEqual(self.healthcheck_port(env, default), '5055')   # recorded port wins
+        # PROXYWEB_STATE_DIR set only in .env: the healthcheck cannot see it and
+        # looks in the default directory entry.sh also wrote to.
+        (default / 'proxyweb.port').write_text('5056\n')
+        self.assertEqual(self.healthcheck_port({'WEBSERVER_PORT': '6000'}, default), '5056')
+
+    def test_gunicorn_timeout_exceeds_the_longest_request(self):
+        """Gunicorn's default 30 s worker timeout equalled the 30 s query
+        timeout and was below the 60 s dump timeout, so a slow request got the
+        whole worker (and its other threads) killed."""
+        import mdb
+        self.run_entry('flask:\n  SECRET_KEY: ' + 'r' * 40 + '\n')
+        timeout = int(self.option('--timeout'))
+        self.assertEqual(timeout, 90)
+        self.assertGreater(timeout, max(mdb.QUERY_TIMEOUT, 60))
+        self.assertEqual(self.option('--graceful-timeout'), '30')
+        self.assertEqual(self.option('--worker-tmp-dir'), '/dev/shm')
+        self.run_entry('flask:\n  SECRET_KEY: ' + 'r' * 40 + '\n', env={'WEBSERVER_TIMEOUT': '150'})
+        self.assertEqual(self.option('--timeout'), '150')
+
+    def test_systemd_unit_passes_the_same_timeout(self):
+        import pathlib
+        unit = pathlib.Path('misc/proxyweb.service').read_text()
+        self.assertIn('Environment=WEBSERVER_TIMEOUT=90', unit)
+        self.assertIn('--timeout ${WEBSERVER_TIMEOUT}', unit)
 
 
 class TestInlineHandlers(unittest.TestCase):

@@ -1333,13 +1333,16 @@ function addSkipVariable() {
 }
 
 function persistSkipVariables(skipList, successMessage) {
+    const headers = {
+        'Content-Type': 'application/json',
+        'X-CSRF-Token': getCsrfToken(),
+    };
+    // An unset revision would be sent as the text "undefined" and fail with a
+    // 409 on an untouched config; send If-Match only when the page has one.
+    if (window.configRevision) headers['If-Match'] = window.configRevision;
     fetch('/api/update_config_skip_variables', {
         method: 'POST',
-        headers: {
-            'If-Match': window.configRevision,
-            'Content-Type': 'application/json',
-            'X-CSRF-Token': getCsrfToken(),
-        },
+        headers: headers,
         body: JSON.stringify({
             skip_variables: skipList
         })

@@ -162,7 +162,8 @@ dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 1rem; }
 [data-bs-theme=dark] :is(.alert-success,.alert-success-custom) { background: #123a33 !important; color: #c3f2df !important; }
 [data-bs-theme=dark] .alert-danger { background: #3d1f1d !important; color: #ffd0cb !important; }
 [data-bs-theme=dark] .alert-info { background: #18324a !important; color: #d3e7fb !important; }
-[data-bs-theme=dark] :is(.alert-success,.alert-success-custom,.alert-danger,.alert-info) :is(h4,h5,strong,span,p) { color: inherit !important; }
+[data-bs-theme=dark] .notification-toast.alert-warning { background: #3b3016 !important; color: #ffe9a8 !important; }
+[data-bs-theme=dark] :is(.alert-success,.alert-success-custom,.alert-danger,.alert-info,.notification-toast.alert-warning) :is(h4,h5,strong,span,p) { color: inherit !important; }
 [data-bs-theme=dark] .null-value { background: #26384c; color: #c1ccda; }
 [data-bs-theme=dark] .current-location { background: #26384c; color: var(--ink); }
 [data-bs-theme=dark] .modal-sql-pre { background: #152335 !important; color: var(--ink) !important; border-color: var(--line) !important; }

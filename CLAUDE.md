@@ -60,9 +60,9 @@ sudo make uninstall
 ### Core Files
 
 - **`app.py`** — Flask application. All routes live here. A per-request `db` dict (on `flask.g.db`) acts as an in-memory connection/cache store passed into `mdb` functions; it's initialised in a `@before_request` hook and its cursors/connections are closed in a `@teardown_request` hook so gunicorn thread workers don't share handles.
-- **`security.py`** — session policy (`sign_in`, `session_valid`: idle/absolute expiry, sign-out when `auth` changes), the per-IP login limiter (`login_allowed`, a flock-guarded JSON file in `PROXYWEB_STATE_DIR`), `can_write(server)`, `signing_key`, and the response headers + audit log line (`headers_and_audit`).
+- **`security.py`** — session policy (`sign_in`, `session_valid`: idle/absolute expiry, sign-out when `auth` changes), the per-IP login limiter (`login_allowed` is a read-only check that aborts 429; `login_failed` records a rejected password — successes are never counted; one flock-guarded JSON file in `PROXYWEB_STATE_DIR`), `can_write(server)`, `signing_key`, and the response headers + audit log line (`headers_and_audit`).
 - **`config_store.py`** — `save()` (validate, lock, revision check → `Conflict`/409, dated snapshot in `config/backups/` + `config.yml.bak`, atomic write, cache drop), `snapshots()`, and secret masking for the structured editor (`masked`, `preserve_secrets`).
-- **`query_history.py`** — per-server query history files under `data/history/` (locked append, bounded to 1000 entries).
+- **`query_history.py`** — per-server query history files under `<PROXYWEB_STATE_DIR>/history/` (default `data/history/`, created 0700; locked append, bounded to 1000 entries).
 - **`mdb.py`** — All database logic. Connects to ProxySQL via `mysql.connector`, executes queries, parses results, and handles config YAML manipulation.
 - **`oidc.py`** — Minimal OIDC Authorization Code client for Okta SSO (`requests` only, no Authlib). Stateless functions taking current config values, so runtime config edits need no client re-registration.
 - **`config/config.yml`** — Single config file for everything: ProxySQL server DSNs, auth credentials, Flask settings, hidden tables, adhoc report definitions, and SQL shortcut menus.
@@ -136,7 +136,7 @@ All writes to `config/config.yml` must go through `mdb.atomic_write(path, conten
 
 On Docker single-file bind-mounts `os.replace()` raises EXDEV/EBUSY; set `PROXYWEB_ALLOW_NONATOMIC_WRITE=1` (as the test compose file does) to opt into a non-atomic fallback that truncates and writes in place. The fallback is off by default to keep atomicity guarantees in production deployments.
 
-Every config write goes through `_backup_and_write_config()` → `config_store.save()`, which validates YAML syntax and shape (`mdb.validate_config`, raising `mdb.ConfigValidationError` — the one ValueError subclass whose message is safe to show users), takes a lock, compares the caller's revision (`If-Match` header or `revision` form field; omitted = no check) and raises `config_store.Conflict` (HTTP 409) when the file changed since it was loaded, keeps a dated snapshot in `config/backups/` (last ten) plus `config.yml.bak`, writes, and then drops the config cache. Handlers must not re-validate beforehand — that just parses the file twice.
+Server names are checked by `mdb.check_server_name` inside `validate_config_shape` (≤64 of `A-Za-z0-9_.-`, not leading `.`/`-`, no `..`, not a ProxyWeb URL such as `settings`/`login`/`api`/`static`); `format_yaml_value`/`_yaml_key` quote any string YAML would not read back as text (numeric passwords, a server named `123`). Every config write goes through `_backup_and_write_config()` → `config_store.save()`, which validates YAML syntax and shape (`mdb.validate_config`, raising `mdb.ConfigValidationError` — the one ValueError subclass whose message is safe to show users), takes a lock, compares the caller's revision (`If-Match` header or `revision` form field; omitted = no check) and raises `config_store.Conflict` (HTTP 409) when the file changed since it was loaded, keeps a dated snapshot in `config/backups/` (last ten) plus `config.yml.bak`, writes, and then drops the config cache. Handlers must not re-validate beforehand — that just parses the file twice.
 
 Env overrides (`mdb._apply_env_overrides`, including servers defined only by `PROXYWEB_SERVERS`) are applied to each caller's copy, not cached. Anything shown in the settings editor, exported, or written back to disk must use `mdb.get_config(config, apply_env=False)` so env servers and secrets never land in the file (`TestEnvServerNotPersisted`).
 
@@ -212,6 +212,9 @@ The container entrypoint (`misc/entry.sh`) respects:
 - `WEBSERVER_PORT` (default: 5000)
 - `WEBSERVER_WORKERS` (default: 2)
 - `WEBSERVER_THREADS` (default: 2)
+- `WEBSERVER_TIMEOUT` (default: 90) — gunicorn worker timeout; must stay above `PROXYWEB_QUERY_SECONDS` and the 60 s dump timeout
+
+The entrypoint also records the bound port in `<PROXYWEB_STATE_DIR or /app/data>/proxyweb.port` (and `/app/data`) for the image `HEALTHCHECK`; never write it under `/tmp`.
 
 ## Regression Tests
 
@@ -285,4 +288,14 @@ Rules:
 | raw YAML save wrote the browser's CRLF line endings into `config.yml` (textarea submissions are always CRLF) | `TestFlaskRouteGuards.test_raw_save_writes_lf_line_endings` (unit, checks the file bytes) |
 | `-vvv` echoes the statement before its status, so a value containing "Query OK, 0 rows affected" turned a successful row write into a 409 | `TestExecuteChangeCliOptions.test_stale_row_ignores_status_text_echoed_from_the_sql` (unit) |
 | the `INTO OUTFILE/DUMPFILE` read-only check matched inside literals and comments (`SELECT 'into outfile'` refused) | `TestFlaskRouteGuards.test_select_into_outfile_is_not_read_only` (unit) |
+| numeric-looking strings (`0123`, `2024-01-05`) were written unquoted, so a password silently changed on the next Settings save; `format_yaml_value` now quotes anything YAML would not read back as the same text (also keys) | `TestFormatYamlValue.test_numeric_and_date_looking_strings_stay_strings` (unit), `TestNumericPasswordSavedAsText` |
+| an empty `servers:`/server/`dsn:` block (None) crashed `config_store.masked`/`preserve_secrets` and Test Connection | `TestFlaskRouteGuards.test_empty_servers_block_does_not_crash_the_settings_editor` (unit) |
+| config diff never listed `proxysql_servers` (`_list_config_tables` lacked the `proxysql_` prefix) | `TestConfigDiffProxysqlServers`, `TestConfigDiffHelpers.test_proxysql_cluster_nodes_table_is_diffed` (unit) |
+| every POST /login counted toward the limit (successes, blocked requests rewrote the file, disabled local login); now only rejected passwords count and a blocked request writes nothing | `TestFlaskRouteGuards.test_blocked_login_attempts_cost_no_disk_write`, `test_successful_logins_do_not_use_up_the_limit`, `test_posts_with_local_login_disabled_are_not_counted` (unit) |
+| server names were unvalidated (`settings` shadowed a route; quotes/line breaks reached headers, history file names, YAML) | `TestServerNameValidation` (integration + unit) |
+| gunicorn's default 30 s timeout equalled the query timeout and was below the 60 s dump | `TestEntrypoint.test_gunicorn_timeout_exceeds_the_longest_request` (unit) |
+| `showNotification(..., 'warning')` rendered as a red error | `test/browser.py` (warning toast colour + axe, both themes) |
+| import / skip-variables sent the text `null`/`undefined` as the config revision → false 409 | `test/browser.py` (request headers/body) |
+| query history ignored `PROXYWEB_STATE_DIR` and was created with default permissions | `TestHistoryFollowsStateDir` (unit) |
+| the healthcheck port lived in a fixed `/tmp` file (symlink follow; an empty file broke the probe) | `TestEntrypoint.test_port_file_never_follows_a_planted_symlink`, `test_healthcheck_reads_the_recorded_port_and_survives_an_empty_file` (unit) |
 | layout/contrast problems only a person would notice (navbar overflow at laptop widths, unreadable dark headers, stale breadcrumb, off-centre login, floating version label) | `test/browser.py` page tour |

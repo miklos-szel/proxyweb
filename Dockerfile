@@ -17,6 +17,7 @@ RUN chmod -R a+rX templates static
 COPY --chmod=755 misc/entry.sh ./
 COPY --chown=proxyweb:proxyweb --chmod=600 config/config.yml config/
 USER proxyweb
-# Port written by entry.sh (it may come from a mounted .env), else the env value.
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD python -c "import os, urllib.request; f='/tmp/proxyweb.port'; port=open(f).read().strip() if os.path.exists(f) else os.getenv('WEBSERVER_PORT','5000'); urllib.request.urlopen('http://127.0.0.1:' + port + '/login', timeout=3)"
+# Port written by entry.sh into the state directory (it may come from a
+# mounted .env); a missing or empty file falls back to the environment.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD python -c "import os, urllib.request; read = lambda d: open(d + '/proxyweb.port').read().strip() if os.path.exists(d + '/proxyweb.port') else ''; port = read(os.getenv('PROXYWEB_STATE_DIR', '/app/data')) or read('/app/data') or os.getenv('WEBSERVER_PORT', '5000'); urllib.request.urlopen('http://127.0.0.1:' + port + '/login', timeout=3)"
 ENTRYPOINT ["./entry.sh"]

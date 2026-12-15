@@ -509,7 +509,7 @@ def login():
     local_login_disabled = okta_cfg['disable_local_login']
 
     if request.method == 'POST':
-        security.login_allowed()
+        security.login_allowed()  # 429 while over the failed-attempt limit
         if local_login_disabled:
             message = SSO_ERROR_MESSAGES['local_disabled']
         else:
@@ -527,6 +527,7 @@ def login():
                   and hmac.compare_digest(str(readonly_password).encode('utf-8'), pass_b)):
                 security.sign_in(cfg, 'readonly')
                 return redirect(url_for('render_list_dbs'))
+            security.login_failed()
             message="Invalid credentials!"
     elif request.args.get('sso_error'):
         message = SSO_ERROR_MESSAGES.get(request.args['sso_error'], '')
@@ -1036,8 +1037,8 @@ def settings_test_connection():
         return jsonify({'success': False, 'error': 'Invalid request'}), 400
     if not data.get('passwd'):
         cfg = mdb.get_config(config, apply_env=False)
-        for dsn in cfg['servers'].get(data.get('server'), {}).get('dsn', []):
-            if all(str(dsn.get(k, '')) == str(data.get(k, '')) for k in ('host', 'port', 'user')):
+        for dsn in config_store.dsn_list(cfg, data.get('server')):
+            if isinstance(dsn, dict) and all(str(dsn.get(k, '')) == str(data.get(k, '')) for k in ('host', 'port', 'user')):
                 data['passwd'] = dsn.get('passwd', '')
                 break
     result = mdb.test_server_connection(data)

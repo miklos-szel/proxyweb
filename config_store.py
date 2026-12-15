@@ -50,6 +50,15 @@ def save(path, content, key, expected=None):
     return revision(content, key)
 
 
+def dsn_list(cfg, name):
+    """The DSN entries of server ``name``. An empty ``servers:``, server or
+    ``dsn:`` block parses as None, which must not crash the settings editor
+    (it is how a broken file gets fixed)."""
+    server = (cfg.get('servers') or {}).get(name)
+    dsns = server.get('dsn') if isinstance(server, dict) else None
+    return dsns if isinstance(dsns, list) else []
+
+
 def masked(cfg):
     """The caller supplies a private copy of file-only settings."""
     for name in ('admin_password', 'readonly_password'):
@@ -57,9 +66,10 @@ def masked(cfg):
     if cfg['auth'].get('okta'):
         cfg['auth']['okta']['client_secret'] = ''
     cfg['flask']['SECRET_KEY'] = ''
-    for server in cfg['servers'].values():
-        for dsn in server.get('dsn', []):
-            dsn['passwd'] = ''
+    for name in cfg.get('servers') or {}:
+        for dsn in dsn_list(cfg, name):
+            if isinstance(dsn, dict):
+                dsn['passwd'] = ''
     return cfg
 
 
@@ -76,9 +86,10 @@ def preserve_secrets(form, cfg):
             continue
         i = match.group(1)
         source = form.get(f'server_{i}_source', name)
-        for j, dsn in enumerate(cfg['servers'].get(source, {}).get('dsn', [])):
+        for j, dsn in enumerate(dsn_list(cfg, source)):
             prefix = f'server_{i}_dsn_{j}_'
-            if prefix + 'host' not in form or form.get(prefix + 'passwd'):
+            if (not isinstance(dsn, dict) or prefix + 'host' not in form
+                    or form.get(prefix + 'passwd')):
                 continue
             if all(str(dsn.get(k, '')) == form.get(prefix + k, '') for k in ('host', 'port', 'user')):
                 form[prefix + 'passwd'] = dsn.get('passwd', '')

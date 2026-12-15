@@ -11,9 +11,12 @@ Tagged releases live at <https://github.com/miklos-szel/proxyweb/releases>.
 ## [2.7.0] — 2026-12-15
 
 ### Security
-- Login is CSRF-protected and logout is POST-only. Password attempts are
-  limited per client IP (`PROXYWEB_LOGIN_ATTEMPTS` per `PROXYWEB_LOGIN_WINDOW`,
-  HTTP 429), counted in a locked JSON file shared by all workers.
+- Login is CSRF-protected and logout is POST-only. Rejected password attempts
+  are limited per client IP (`PROXYWEB_LOGIN_ATTEMPTS` per
+  `PROXYWEB_LOGIN_WINDOW`, HTTP 429), counted in a locked JSON file shared by
+  all workers. Successful sign-ins do not count (users behind one shared
+  address cannot lock each other out), and a blocked request costs no disk
+  write.
 - Sessions expire after 30 minutes idle and 8 hours in total, and end when any
   `auth` setting changes. New `PROXYWEB_SECRET_KEY` override; cookies are
   HttpOnly/SameSite=Lax (`PROXYWEB_SECURE_COOKIE=1` adds Secure).
@@ -51,6 +54,16 @@ Tagged releases live at <https://github.com/miklos-szel/proxyweb/releases>.
 - Gunicorn refuses the shipped placeholder signing key (also when quoted in
   YAML); the dev server, or `PROXYWEB_ALLOW_INSECURE_SECRET=1`, uses a
   random per-process key instead.
+- Server names are checked when the configuration is saved: up to 64 letters,
+  digits, `_`, `-` and `.` (not leading, not `..`), and not `login`, `logout`,
+  `settings`, `api`, `static` or `favicon.ico`, which are ProxyWeb's own URLs.
+  Quotes, slashes and line breaks in a name reached download headers, history
+  file names and the YAML. A server already saved under another name keeps
+  working, but must be renamed before the next save.
+- The container records the port it listens on (for its healthcheck) in the
+  private state directory instead of a fixed file in the shared `/tmp`, written
+  by rename so a planted symlink is never followed, and an empty file falls
+  back to `WEBSERVER_PORT`.
 
 ### Added
 - Per-server `environment` (production, staging, test, development; default:
@@ -80,12 +93,34 @@ Tagged releases live at <https://github.com/miklos-szel/proxyweb/releases>.
   directories must be writable by that UID. The entrypoint parses `.env`
   instead of sourcing it.
 - The systemd unit runs with `ProtectSystem=strict` and related hardening.
+- Gunicorn's worker timeout is 90 seconds (`WEBSERVER_TIMEOUT`, with a 30 second
+  graceful timeout) instead of its default 30, which equalled the query
+  timeout and was below the 60 second dump timeout, so a slow request got the
+  whole worker killed. In the container its heartbeat files live in `/dev/shm`.
+- Query history is kept under `PROXYWEB_STATE_DIR` (`<state>/history`, created
+  private), like the login attempt file. The default is unchanged
+  (`data/history`); if you set `PROXYWEB_STATE_DIR`, move `data/history` there
+  to keep the existing history.
 - Dependencies updated (Flask 3.1.3, PyYAML 6.0.5, mysql-connector-python
   9.7.0, gunicorn 26.2.0, requests 2.34.2).
 
 ### Fixed
 - Editing one column of a row no longer turns another column's stored empty
   string into NULL.
+- A numeric-looking password (`0123`, `1.00`, `2024-01-05`) saved from
+  Settings was written unquoted, so YAML read it back as a number or date
+  (`0123` became `83`) and the admin or DSN password silently changed. Any
+  text YAML would not read back as the same text is now quoted, also as a
+  key (a server named `123`).
+- A `servers:` (or server, or `dsn:`) block left empty in `config.yml` crashed
+  the settings editor and Test Connection, the place to repair it.
+- Config diff compares `proxysql_servers` (ProxySQL Cluster nodes), which it
+  never listed.
+- Warning notices (such as "Could not format this statement") appeared as red
+  errors; they are amber now, readable in both themes.
+- Importing a configuration, or saving skip variables, before a revision was
+  loaded sent the text `null`/`undefined` and failed with a false "changed by
+  someone else" 409.
 - `make proxyweb-run-mappedconf` mounted the config at the wrong path.
 - Saving from the raw YAML editor stored the browser's CRLF line endings in
   `config.yml`; it is now written with LF.

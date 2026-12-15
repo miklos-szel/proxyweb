@@ -50,8 +50,23 @@ if [[ "${PROXYWEB_SECRET_KEY:-}" == "$placeholder" ]] || { [[ -z "${PROXYWEB_SEC
 fi
 
 # The healthcheck runs outside this process, so a WEBSERVER_PORT from .env is
-# invisible to it: record the port actually bound.
-echo "${WEBSERVER_PORT:-5000}" > /tmp/proxyweb.port 2>/dev/null || true
+# invisible to it: record the port actually bound in the private state
+# directory (never a fixed path in the shared /tmp). Each file is created
+# exclusively and renamed into place, so a planted symlink is never followed
+# and a failed write never leaves an empty file behind. /app/data is also
+# written when PROXYWEB_STATE_DIR (maybe set only in .env) points elsewhere,
+# as that is where the healthcheck looks without the variable.
+for dir in "${PROXYWEB_STATE_DIR:-/app/data}" /app/data; do
+    if mkdir -p "$dir" 2>/dev/null && tmp=$(mktemp "$dir/.proxyweb.port.XXXXXX" 2>/dev/null); then
+        { echo "${WEBSERVER_PORT:-5000}" > "$tmp" && mv -f "$tmp" "$dir/proxyweb.port"; } 2>/dev/null \
+            || rm -f "$tmp"
+    fi
+done
 
+# The worker timeout must exceed the longest request: queries stop after
+# PROXYWEB_QUERY_SECONDS (30) and a dump after 60 s; gunicorn's default 30 s
+# killed the whole worker (and its other threads) mid-request. Heartbeat files
+# go to /dev/shm: on a container's overlay /tmp they can stall the worker.
 exec gunicorn --no-control-socket --chdir /app wsgi:app --workers "${WEBSERVER_WORKERS:-2}" \
-    --threads "${WEBSERVER_THREADS:-2}" --bind "0.0.0.0:${WEBSERVER_PORT:-5000}"
+    --threads "${WEBSERVER_THREADS:-2}" --bind "0.0.0.0:${WEBSERVER_PORT:-5000}" \
+    --timeout "${WEBSERVER_TIMEOUT:-90}" --graceful-timeout 30 --worker-tmp-dir /dev/shm

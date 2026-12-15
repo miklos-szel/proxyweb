@@ -1025,7 +1025,10 @@ function importConfig() {
 
     const formData = new FormData();
     formData.append('yaml_content', yamlContent);
-    formData.set('revision', formState.revision);
+    // No revision loaded (e.g. the editor could not parse a broken file):
+    // send none rather than the text "null", which the server would answer
+    // with a 409. Importing is how a broken file gets replaced.
+    if (formState.revision) formData.set('revision', formState.revision);
 
     const importBtn = document.getElementById('importConfirmBtn');
     setButtonLoading(importBtn, true);

@@ -93,7 +93,7 @@ sudo make install
 
 Visit `http://<host>:5000/settings/edit/` to configure the server connection. Optional environment overrides (such as `WEBSERVER_PORT` or `PROXYWEB_*` variables) can be placed in `/usr/local/proxyweb/.env` and applied with `sudo systemctl restart proxyweb`. To remove the service and installation directory, run `sudo make uninstall`.
 
-The service runs with `ProtectSystem=strict` and may only write `/usr/local/proxyweb/config` and `/usr/local/proxyweb/data`. If you set `PROXYWEB_STATE_DIR` (login attempt counter) to another directory, create it for the `proxyweb` user and allow it in a drop-in:
+The service runs with `ProtectSystem=strict` and may only write `/usr/local/proxyweb/config` and `/usr/local/proxyweb/data`. If you set `PROXYWEB_STATE_DIR` (login attempt counter and query history) to another directory, create it for the `proxyweb` user and allow it in a drop-in:
 
 ```bash
 sudo install -d -o proxyweb -g proxyweb -m 0700 /var/lib/proxyweb
@@ -174,9 +174,10 @@ When running in Docker, place variables in a `.env` file mounted at `/app/.env` 
 |---|---:|---|
 | `PROXYWEB_SESSION_IDLE_SECONDS` | 1800 | Sign out after this much inactivity |
 | `PROXYWEB_SESSION_MAX_SECONDS` | 28800 | Absolute session lifetime |
-| `PROXYWEB_LOGIN_ATTEMPTS` | 10 | Password submissions per client IP and window; more get HTTP 429 |
+| `PROXYWEB_LOGIN_ATTEMPTS` | 10 | Rejected passwords per client IP and window; more get HTTP 429 (successful sign-ins are not counted) |
 | `PROXYWEB_LOGIN_WINDOW` | 60 | Window in seconds. Counted in `data/login_attempts.json`, shared by all workers |
-| `PROXYWEB_STATE_DIR` | `data/` | Where the login attempt file lives |
+| `PROXYWEB_STATE_DIR` | `data/` | Where the login attempt file and the query history (`history/`) live |
+| `WEBSERVER_TIMEOUT` | 90 | Gunicorn worker timeout in seconds; keep it above `PROXYWEB_QUERY_SECONDS` and the 60 s dump limit |
 | `PROXYWEB_REQUEST_BYTES` | 2097152 | Maximum request size |
 | `PROXYWEB_QUERY_SECONDS` | 30 | Read/write timeout for queries and SQL changes |
 | `PROXYWEB_RESULT_ROWS` | 5000 | Maximum rows returned by an editor query or report |
