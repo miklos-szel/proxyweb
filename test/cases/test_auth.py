@@ -3,6 +3,7 @@
 
 import re
 import unittest
+from testlib import csrf_for
 
 import requests
 
@@ -34,7 +35,7 @@ class TestAuth(unittest.TestCase):
         s = requests.Session()
         resp = s.post(
             f"{BASE_URL}/login",
-            data={"username": "wrong", "password": "wrong"},
+            data={"_csrf_token": csrf_for(s), "username": "wrong", "password": "wrong"},
             allow_redirects=True,
             timeout=10,
         )
@@ -48,7 +49,7 @@ class TestAuth(unittest.TestCase):
         s = requests.Session()
         resp = s.post(
             f"{BASE_URL}/login",
-            data={"username": "admín", "password": "pässword"},
+            data={"_csrf_token": csrf_for(s), "username": "admín", "password": "pässword"},
             allow_redirects=True,
             timeout=10,
         )
@@ -70,7 +71,7 @@ class TestAuth(unittest.TestCase):
         s = ProxyWebSession()
         s.login()
         # After logout, accessing / should redirect to login
-        resp = s.session.get(f"{BASE_URL}/logout", allow_redirects=True, timeout=10)
+        resp = s.session.post(f"{BASE_URL}/logout", data={"_csrf_token": s.csrf_token}, allow_redirects=True, timeout=10)
         self.assertIn("login", resp.url)
         # Without re-login, / should be protected
         resp2 = s.session.get(f"{BASE_URL}/", allow_redirects=False, timeout=10)
@@ -322,7 +323,7 @@ class TestNoServersRedirect(unittest.TestCase):
         # Login follows redirect to / which returns 503; don't raise
         resp = ro.session.post(
             f"{BASE_URL}/login",
-            data={"username": "readonly", "password": "readonly42"},
+            data={"_csrf_token": csrf_for(ro.session), "username": "readonly", "password": "readonly42"},
             allow_redirects=True,
             timeout=10,
         )
@@ -333,7 +334,7 @@ class TestNoServersRedirect(unittest.TestCase):
 class TestCsrfProtection(unittest.TestCase):
     """POST requests without a valid CSRF token are rejected with 403.
 
-    Guards the csrf_protect before_request handler: every POST except /login
+    Guards the csrf_protect before_request handler: every POST including /login
     must carry the per-session token in the _csrf_token form field or the
     X-CSRF-Token header. Without this test the protection could be removed or
     broken and the rest of the suite would stay green (it always sends a token).

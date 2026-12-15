@@ -1,0 +1,146 @@
+"""Bounded, locked per-server SQL history (``<state dir>/history/<server>.json``,
+the state dir being ``PROXYWEB_STATE_DIR`` or ``data/``)."""
+from datetime import datetime
+import fcntl
+import json
+import logging
+import os
+
+from mdb import atomic_write, state_dir
+
+# Tests point this at a temporary directory; None means <state dir>/history.
+HISTORY_DIR = None
+
+
+def _history_dir(create=False):
+    """The history directory; with ``create`` it exists and is private (0700).
+    It follows PROXYWEB_STATE_DIR, so a relocated (or read-only-install) state
+    directory holds the history too."""
+    directory = HISTORY_DIR or os.path.join(state_dir(create), 'history')
+    if create:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+    return directory
+
+
+def _valid_history_server(server):
+    """
+    Determine whether a server name is safe to use as a filesystem path component.
+
+    Logs a warning if the provided name is empty or contains path separators or traversal sequences.
+
+    Returns:
+        True if the server name is non-empty and does not contain '/', '\\', or '..', False otherwise.
+    """
+    if not server or '/' in server or '\\' in server or '..' in server:
+        logging.warning(f"Invalid server name for history: {server}")
+        return False
+    return True
+
+
+# Oldest entries are dropped beyond this; every append rewrites the file.
+HISTORY_MAX_ENTRIES = 1000
+
+
+def _history_path(server):
+    return os.path.join(_history_dir(), f'{server}.json')
+
+
+def _read_history_file(path, strict=False):
+    """Return the history list stored at ``path`` ([] if the file is missing).
+
+    An unreadable or malformed file yields [] with a warning — fine for
+    display — unless ``strict``, where it raises (OSError/ValueError): an
+    append must not rewrite the file from [] and wipe the existing history.
+    """
+    try:
+        with open(path, 'r') as f:
+            history = json.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        if strict:
+            raise
+        logging.warning("Unreadable history file %s, ignoring it: %s", path, e)
+        return []
+    if not isinstance(history, list):
+        if strict:
+            raise ValueError(f"History file {path} is not a JSON list")
+        logging.warning("History file %s is not a list, ignoring it", path)
+        return []
+    return history
+
+
+def append_query_history(server, sql, user='admin'):
+    """
+    Append a SQL query entry to the per-server JSON history file.
+
+    If `server` is invalid (fails validation), the function is a no-op. The
+    read-modify-write runs under an exclusive ``flock`` on ``<server>.lock`` so
+    concurrent gunicorn threads/workers cannot lose each other's entries, and
+    the file is replaced via atomic_write (a shared ``.tmp`` name used to let
+    two writers clobber each other's temp file). Only the newest
+    HISTORY_MAX_ENTRIES entries are kept.
+
+    Raises OSError/ValueError when the existing file cannot be read or is not a
+    JSON list, rather than overwriting it (a missing file starts a new history).
+
+    Parameters:
+        server (str): Server name used to select the history file (safe name required).
+        sql (str): The SQL statement to record.
+        user (str): Username associated with the query entry; defaults to 'admin'.
+    """
+    if not _valid_history_server(server):
+        return
+    directory = _history_dir(create=True)
+    path = _history_path(server)
+    entry = {"sql": sql, "timestamp": datetime.now().isoformat(), "user": user}
+    # Closing the lock file releases the flock.
+    with open(os.path.join(directory, f'{server}.lock'), 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        history = _read_history_file(path, strict=True)
+        history.append(entry)
+        atomic_write(path, json.dumps(history[-HISTORY_MAX_ENTRIES:], indent=2))
+
+
+def load_query_history(server, limit=None):
+    """
+    Load stored query history for a server.
+
+    Returns the server's history entries in chronological order (oldest first, most recent last). If `limit` is provided, returns only the last `limit` entries. Returns an empty list when the server name is invalid, no history exists, or the file is unreadable or not a JSON list.
+
+    Parameters:
+        server (str): Server identifier (validated for safe file-path use).
+        limit (int | None): If set, return only the most recent `limit` entries.
+
+    Returns:
+        list: A list of history entry dictionaries (each typically contains keys such as `sql`, `ts`/`timestamp`, and `user`).
+    """
+    if not _valid_history_server(server):
+        return []
+    history = _read_history_file(_history_path(server))
+    if limit:
+        return history[-limit:]
+    return history
+
+
+def clear_query_history(server):
+    """
+    Remove the stored per-server query history file.
+
+    Validates the provided server name; if valid and a history file exists for that server, deletes the file. If the server name is invalid or no history file exists, no action is taken.
+
+    Parameters:
+        server (str): Server identifier used to locate the history file (filename is "<server>.json" in the history directory).
+    """
+    if not _valid_history_server(server):
+        return
+    directory = _history_dir()
+    if not os.path.isdir(directory):
+        return
+    path = _history_path(server)
+    # Same lock as append_query_history, or an append that had already read
+    # the file would write the old history back after the clear.
+    with open(os.path.join(directory, f'{server}.lock'), 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.path.exists(path):
+            os.remove(path)

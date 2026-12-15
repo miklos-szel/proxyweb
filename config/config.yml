@@ -3,12 +3,16 @@ global:
   read_only: false
   prod_warning: true
   filter_tables: false
+  # Production servers ask for the typed server name before LOAD/SAVE.
+  prod_confirm_load_save: true
   hide_tables:
   - mysql_collations
   config_diff_skip_variable:
   - admin-cluster_mysql_servers_diffs_before_sync
   - mysql-server_capabilities
   - pgsql-interfaces
+# Optional per server: environment: production|staging|test|development.
+# Without it, a server whose name contains "prod" counts as production.
 servers: {}
 auth:
   admin_user: admin

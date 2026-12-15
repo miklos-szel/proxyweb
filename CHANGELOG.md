@@ -8,6 +8,171 @@ Tagged releases live at <https://github.com/miklos-szel/proxyweb/releases>.
 
 ## [Unreleased]
 
+## [2.7.0] — 2026-12-15
+
+### Security
+- Login is CSRF-protected and logout is POST-only. Rejected password attempts
+  are limited per client IP (`PROXYWEB_LOGIN_ATTEMPTS` per
+  `PROXYWEB_LOGIN_WINDOW`, HTTP 429), counted in a locked JSON file shared by
+  all workers. Successful sign-ins do not count (users behind one shared
+  address cannot lock each other out), and a blocked request costs no disk
+  write.
+- Sessions expire after 30 minutes idle and 8 hours in total, and end when any
+  `auth` setting changes. New `PROXYWEB_SECRET_KEY` override; cookies are
+  HttpOnly/SameSite=Lax (`PROXYWEB_SECURE_COOKIE=1` adds Secure).
+- Security headers, a report-only Content Security Policy
+  (`PROXYWEB_ENFORCE_CSP=1` to enforce), `no-store` on pages, a request size
+  limit and one audit log line per change (who, what, server, result).
+- SQL changes run the mysql client with `--binary-mode`, so client commands
+  such as `\!` (shell) in submitted SQL are no longer executed on the host.
+- The structured settings editor no longer receives stored passwords, the
+  signing key or DSN passwords; a blank field keeps the stored value.
+- Row writes are refused server-side outside the `main` database; LOAD/SAVE
+  menus are hidden on read-only servers; reports must be a single SELECT;
+  `SELECT … INTO OUTFILE/DUMPFILE` is not treated as read-only.
+- Query timeouts and limits for result rows, dumps and exports
+  (`PROXYWEB_QUERY_SECONDS`, `PROXYWEB_RESULT_ROWS`, `PROXYWEB_EXPORT_BYTES`).
+- CSV export neutralises spreadsheet formulas (`=`, `+`, `-`, `@`) except
+  plain numbers.
+- Browser libraries and the Inter font are bundled under `static/vendor`
+  instead of loaded from CDNs.
+- The container never serves with the shipped placeholder signing key: if it
+  cannot be replaced in `config.yml` (read-only or single-file mount), a random
+  key is used for that run.
+- Okta sign-in stamps the session with the same configuration it mapped the
+  role from, so a settings change during the token exchange invalidates it.
+- Fixed stored XSS in large (server-side paged) tables: cell values were
+  inserted as HTML, and `digest_text`'s own escaping was overridden.
+- Inline handlers in the config diff and Quick Queries passed values HTML-
+  escaped inside JS strings, which the browser decodes first: a quote in a
+  table, variable or `misc` category name could run script. Values are now
+  JSON-encoded, and `misc` category names must be identifiers.
+- SQL statement splitting follows SQLite (ProxySQL admin) quoting, where a
+  backslash does not escape a quote: `SELECT '\'; DELETE …` no longer
+  passes the read-only gate, and LOAD/SAVE after such a literal is detected.
+- OIDC discovery, token and userinfo requests no longer follow redirects.
+- Gunicorn refuses the shipped placeholder signing key (also when quoted in
+  YAML); the dev server, or `PROXYWEB_ALLOW_INSECURE_SECRET=1`, uses a
+  random per-process key instead.
+- Server names are checked when the configuration is saved: up to 64 letters,
+  digits, `_`, `-` and `.` (not leading, not `..`), and not `login`, `logout`,
+  `settings`, `api`, `static` or `favicon.ico`, which are ProxyWeb's own URLs.
+  Quotes, slashes and line breaks in a name reached download headers, history
+  file names and the YAML. A server already saved under another name keeps
+  working, but must be renamed before the next save.
+- The container records the port it listens on (for its healthcheck) in the
+  private state directory instead of a fixed file in the shared `/tmp`, written
+  by rename so a planted symlink is never followed, and an empty file falls
+  back to `WEBSERVER_PORT`.
+
+### Added
+- Per-server `environment` (production, staging, test, development; default:
+  a name containing "prod" is production), editable in Settings.
+- `global.prod_confirm_load_save` (default on): on production servers LOAD/SAVE
+  runs only after the server name is typed in the confirmation dialog.
+- SQL editor: syntax highlighting, **Format SQL**, execution time and row count,
+  and a review dialog with the formatted SQL before any non-SELECT runs.
+- Table view: **Columns** menu to hide columns (remembered per table) with
+  **Reset columns**, drag-to-resize headers and a viewer for long cell values.
+- Dark theme (System/Light/Dark, per device) under Settings.
+- Config diff: "Changed rows only" toggle, linked horizontal scrolling and a
+  Change column.
+- Settings keep the last ten dated snapshots in `config/backups/`;
+  *Restore a backup* previews one in the raw editor. Saves ask for
+  confirmation.
+- A settings save or row edit/delete made against stale data is rejected with
+  HTTP 409 instead of overwriting another user's change.
+- The delete dialog names the row; destructive dialogs focus Cancel and Enter
+  no longer confirms them; leaving a page with an unsaved row edit warns.
+- GitHub Actions CI: unit and integration tests, Docker build, dependency
+  audits and Playwright/axe browser checks.
+
+### Changed
+- The Docker image runs as UID 10001 on `python:3.14-slim` with Debian's
+  multi-arch MySQL-compatible client. Mounted `config/` and `data/`
+  directories must be writable by that UID. The entrypoint parses `.env`
+  instead of sourcing it.
+- The systemd unit runs with `ProtectSystem=strict` and related hardening.
+- Gunicorn's worker timeout is 90 seconds (`WEBSERVER_TIMEOUT`, with a 30 second
+  graceful timeout) instead of its default 30, which equalled the query
+  timeout and was below the 60 second dump timeout, so a slow request got the
+  whole worker killed. In the container its heartbeat files live in `/dev/shm`.
+- Query history is kept under `PROXYWEB_STATE_DIR` (`<state>/history`, created
+  private), like the login attempt file. The default is unchanged
+  (`data/history`); if you set `PROXYWEB_STATE_DIR`, move `data/history` there
+  to keep the existing history.
+- Dependencies updated (Flask 3.1.3, PyYAML 6.0.5, mysql-connector-python
+  9.7.0, gunicorn 26.2.0, requests 2.34.2).
+
+### Fixed
+- Editing one column of a row no longer turns another column's stored empty
+  string into NULL.
+- A numeric-looking password (`0123`, `1.00`, `2024-01-05`) saved from
+  Settings was written unquoted, so YAML read it back as a number or date
+  (`0123` became `83`) and the admin or DSN password silently changed. Any
+  text YAML would not read back as the same text is now quoted, also as a
+  key (a server named `123`).
+- A `servers:` (or server, or `dsn:`) block left empty in `config.yml` crashed
+  the settings editor and Test Connection, the place to repair it.
+- Config diff compares `proxysql_servers` (ProxySQL Cluster nodes), which it
+  never listed.
+- Warning notices (such as "Could not format this statement") appeared as red
+  errors; they are amber now, readable in both themes.
+- Importing a configuration, or saving skip variables, before a revision was
+  loaded sent the text `null`/`undefined` and failed with a false "changed by
+  someone else" 409.
+- `make proxyweb-run-mappedconf` mounted the config at the wrong path.
+- Saving from the raw YAML editor stored the browser's CRLF line endings in
+  `config.yml`; it is now written with LF.
+- The default-credentials hint on the login page has readable contrast.
+- The navbar overflowed between 1200 and about 1470 pixels wide, clipping the
+  db/table breadcrumb. It now stays on one line; the breadcrumb truncates
+  with the full path in its tooltip, and hides below 1320 pixels.
+- In the dark theme, table headers on the query history, report and config
+  diff pages stayed light, leaving their column names unreadable.
+- The navbar breadcrumb showed the last table visited, possibly on another
+  server, on pages that are not table views; it now appears on table views
+  only.
+- After a SELECT, a one-line summary (rows returned, time) replaces the
+  repeated query, and longer results are scrolled into view.
+- The version label sits at the bottom of each page instead of floating over
+  the content.
+- Dark theme: report headers, help and error blocks and SQL editor line
+  numbers are readable. Outline button colours and report tables meet
+  contrast and keyboard requirements.
+- The typed-name guard for LOAD/SAVE on production also applies when a
+  comment precedes the command; the review dialog keeps `;` inside quoted
+  values intact.
+- Custom Quick Queries categories (`misc.<name>`) are listed again.
+- Settings: edits typed while a backup preview or the post-save reload is
+  loading are kept; Test Connection finds the stored password of a renamed
+  server; the page's revision always matches the text it shows.
+- Settings: adding or removing servers, DSNs, hide-table, skip-variable and
+  misc entries counts as an edit, and edits made while a save is pending stay
+  (the form stays unsaved). A reload that is skipped because of newer edits
+  no longer hands the form the reloaded revision, so a later save cannot pair
+  it with settings that lack that revision.
+- The entrypoint and `make install` also recognise the placeholder `SECRET_KEY`
+  when a comment follows it (`SECRET_KEY: 1234…  # change me`); before, the
+  container refused to start instead of using the random-key fallback.
+- Export CSV asks to finish a row edit first, which showed hidden columns.
+- `SELECT 'into outfile'` and similar literals no longer count as a write;
+  a row write is no longer reported as a conflict when its values contain
+  mysql's status text.
+- Server-side table page sizes respect `PROXYWEB_RESULT_ROWS`; the Docker
+  healthcheck uses a `WEBSERVER_PORT` set in a mounted `.env`.
+- Config diff: the Disk/Memory/Runtime columns stay pinned when scrolling
+  sideways (the Change column now follows them).
+- Quick Queries submenus work from the keyboard (arrows, Escape) with
+  `aria-expanded` kept in sync, and stay inside the menu on phones; dark
+  theme submenus, the Skip Variables modal, alerts and `NULL` pills are
+  readable.
+- Editing a row puts focus in the row (Enter/Escape work at once) and returns
+  it to the Edit button afterwards.
+- Editor scripts load deferred instead of blocking the first paint; tooltips
+  of replaced table pages are disposed; the column chooser refreshes once
+  per frame instead of per DOM change.
+
 ## [2.6.0] — 2026-12-07
 
 ### Added
@@ -494,7 +659,9 @@ Tagged releases live at <https://github.com/miklos-szel/proxyweb/releases>.
 
 See the git history for earlier milestones.
 
-[Unreleased]: https://github.com/miklos-szel/proxyweb/compare/v2.4.0...HEAD
+[Unreleased]: https://github.com/miklos-szel/proxyweb/compare/v2.7.0...HEAD
+[2.7.0]: https://github.com/miklos-szel/proxyweb/compare/v2.6.0...v2.7.0
+[2.6.0]: https://github.com/miklos-szel/proxyweb/compare/v2.2.1...v2.6.0
 [2.4.0]: https://github.com/miklos-szel/proxyweb/compare/v2.2.1...v2.4.0
 [2.2.1]: https://github.com/miklos-szel/proxyweb/compare/v2.1.5...v2.2.1
 [2.1.5]: https://github.com/miklos-szel/proxyweb/compare/v2.1.4...v2.1.5

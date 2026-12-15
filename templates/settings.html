@@ -367,6 +367,14 @@
             </button>
         </div>
 
+        {% if backups %}
+        <details class="mb-3"><summary>Restore a backup</summary>
+            <label for="snapshot">Saved configuration (UTC)</label>
+            <select id="snapshot">{% for name in backups %}<option>{{ name }}</option>{% endfor %}</select>
+            <button type="button" class="btn btn-outline-primary" onclick="previewBackup(document.getElementById('snapshot').value)">Preview backup</button>
+            <p>Review the YAML before saving. Saving replaces the current file.</p>
+        </details>
+        {% endif %}
         <!-- UI Editor Mode -->
         <div id="ui-editor" class="settings-card">
             <div class="settings-card-header">
@@ -378,6 +386,13 @@
 
             <div class="settings-card-body">
                 <form id="settings-form">
+                    <section class="ui-editor-section p-3">
+                        <label for="theme">Appearance</label>
+                        <select id="theme" class="form-select" form="localPreferences">
+                            <option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option>
+                        </select>
+                        <small>Saved on this device immediately.</small>
+                    </section>
                     <!-- Global Section -->
                     <div class="ui-editor-section">
                         <div class="ui-editor-section-header collapsible collapsed" onclick="toggleSection(this)">
@@ -409,7 +424,15 @@
                                     <input type="checkbox" id="global_prod_warning" name="global_prod_warning" checked />
                                     <label for="global_prod_warning">Highlight Prod Servers (red header border)</label>
                                 </div>
-                                <small style="color: var(--secondary-color); font-size: 0.85rem;">Draw a red border around the page header when the selected server's name contains "prod"</small>
+                                <small style="color: var(--secondary-color); font-size: 0.85rem;">Draw a red border around the page header when the selected server is a production server (its Environment is Production, or "Detect from name" and the name contains "prod")</small>
+                            </div>
+
+                            <div class="form-group">
+                                <div class="checkbox-group">
+                                    <input type="checkbox" id="global_prod_confirm_load_save" name="global_prod_confirm_load_save" checked />
+                                    <label for="global_prod_confirm_load_save">Type Server Name to Confirm LOAD/SAVE on Prod</label>
+                                </div>
+                                <small style="color: var(--secondary-color); font-size: 0.85rem;">On production servers, LOAD/SAVE commands run only after the server name is typed in the confirmation dialog</small>
                             </div>
 
                             <div class="form-group">
@@ -480,7 +503,7 @@
                                     <i class="fas fa-lock"></i> Admin Password
                                 </label>
                                 <div class="input-group">
-                                    <input type="password" id="auth_admin_password" name="auth_admin_password" class="form-control" placeholder="********" />
+                                    <input type="password" id="auth_admin_password" name="auth_admin_password" class="form-control" autocomplete="new-password" placeholder="Unchanged if blank" />
                                     <button type="button" class="btn btn-outline-secondary" onclick="togglePasswordVisibility('auth_admin_password', this)" aria-label="Toggle password visibility" title="Show/hide password">
                                         <i class="fas fa-eye"></i>
                                     </button>
@@ -499,7 +522,7 @@
                                     <i class="fas fa-lock"></i> Read-Only Password
                                 </label>
                                 <div class="input-group">
-                                    <input type="password" id="auth_readonly_password" name="auth_readonly_password" class="form-control" placeholder="********" />
+                                    <input type="password" id="auth_readonly_password" name="auth_readonly_password" class="form-control" autocomplete="new-password" placeholder="Unchanged if blank" />
                                     <button type="button" class="btn btn-outline-secondary" onclick="togglePasswordVisibility('auth_readonly_password', this)" aria-label="Toggle password visibility" title="Show/hide password">
                                         <i class="fas fa-eye"></i>
                                     </button>
@@ -590,7 +613,8 @@
                                 <label for="flask_SECRET_KEY">
                                     <i class="fas fa-key"></i> Secret Key
                                 </label>
-                                <input type="text" id="flask_SECRET_KEY" name="flask_SECRET_KEY" class="form-control" placeholder="12345678901234567890" />
+                                <input type="password" autocomplete="new-password" id="flask_SECRET_KEY" name="flask_SECRET_KEY" class="form-control" placeholder="Unchanged if blank" minlength="32" />
+                                <small>Use at least 32 random characters. Restart all workers after changing the signing key.</small>
                             </div>
 
                             <div class="form-group">
@@ -649,6 +673,7 @@
 
             <div class="settings-card-body">
                 <form action="/settings/save/" method="post">
+                    <input type="hidden" name="revision" value="{{ revision }}">
                     <input type="hidden" name="_csrf_token" value="{{ session.get('csrf_token', '') }}">
                     <div class="mb-4">
                         <label for="settings-raw" class="form-label">

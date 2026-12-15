@@ -28,16 +28,21 @@ import re
 import os
 import mdb
 import oidc
+import security
+import config_store
+import query_history as history_store
+from pathlib import Path
+import time
 
 app = Flask(__name__)
 
 # Behind a TLS-terminating reverse proxy Flask sees plain http, so the OIDC
 # redirect_uri would be built as http:// and rejected by _okta_redirect_uri.
-# PROXYWEB_TRUST_PROXY=1 trusts one proxy hop's X-Forwarded-Proto/Host. Off by
+# PROXYWEB_TRUST_PROXY=1 trusts one proxy hop's X-Forwarded-For/Proto/Host. Off by
 # default: without a proxy in front, clients could spoof these headers.
 if os.environ.get('PROXYWEB_TRUST_PROXY') == '1':
     from werkzeug.middleware.proxy_fix import ProxyFix
-    app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 CHANGELOG_URL = 'https://github.com/miklos-szel/proxyweb/blob/main/CHANGELOG.md'
 
@@ -73,18 +78,37 @@ def _get_request_config():
     return g._req_config
 
 
+def _server_environment(cfg, server):
+    """``servers.<name>.environment`` when set explicitly, else 'production'
+    for a name containing 'prod' (the historical prod_warning rule)."""
+    server_config = (cfg.get('servers') or {}).get(server) or {}
+    environment = server_config.get('environment')
+    if not environment or environment == 'auto':
+        environment = 'production' if 'prod' in (server or '').lower() else 'unspecified'
+    return environment
+
+
 @app.context_processor
 def inject_prod_warning():
     try:
-        global_cfg = _get_request_config().get('global') or {}
+        cfg = _get_request_config()
+        global_cfg = cfg.get('global') or {}
         prod_warning = bool(global_cfg.get('prod_warning', True))
         filter_tables = bool(global_cfg.get('filter_tables', False))
+        prod_confirm = bool(global_cfg.get('prod_confirm_load_save', True))
+        environment = _server_environment(cfg, session.get('server') or '')
     except Exception:
         prod_warning = True
         filter_tables = False
+        prod_confirm = True
+        environment = 'unspecified'
     return {
+        'environment': environment,
+        'export_limit': mdb.MAX_EXPORT,
+        'page_rows_cap': mdb.MAX_PAGE_ROWS,
         'prod_warning_enabled': prod_warning,
         'filter_tables_enabled': filter_tables,
+        'prod_confirm_enabled': prod_confirm,
     }
 
 
@@ -112,6 +136,8 @@ def inject_nav_context():
 def inject_admin_quick_queries():
     """Per-module LOAD/SAVE menus for the SQL editor's Quick Queries."""
     def admin_quick_queries():
+        if session.get('read_only'):
+            return []
         # Memoised per request: the template calls this twice (menu + JS vars).
         if 'quick_queries' not in g:
             g.quick_queries = mdb.admin_quick_queries(g.get('nav_protocols'))
@@ -120,17 +146,18 @@ def inject_admin_quick_queries():
 
 
 def _backup_and_write_config(yaml_content):
-    """Validate the new content, back up the current config file to
-    <config>.bak, then write the new content — both writes atomic."""
-    mdb.validate_config(yaml_content)
-    with open(config, "r") as src:
-        current_content = src.read()
-    mdb.atomic_write(config + ".bak", current_content)
-    mdb.atomic_write(config, yaml_content)
-    # get_config() caches the parse keyed by (mtime, size); drop it explicitly
-    # so a save is visible even within one filesystem timestamp tick.
-    mdb.invalidate_config_cache(config)
+    """Validate and save ``yaml_content`` through ``config_store.save`` (lock,
+    dated snapshot + config.yml.bak, atomic write, cache drop). A revision the
+    page loaded with (``If-Match`` header or ``revision`` form field) that no
+    longer matches the file raises ``config_store.Conflict`` (HTTP 409)."""
+    expected = request.headers.get('If-Match') or request.form.get('revision') or None
+    g.revision = config_store.save(config, yaml_content, app.secret_key, expected)
     g.pop('_req_config', None)
+
+
+@app.errorhandler(config_store.Conflict)
+def stale_configuration(error):
+    return jsonify(success=False, error='Configuration changed. Reload and compare your edits before saving.'), 409
 
 
 def _log_api_request(endpoint, params):
@@ -157,9 +184,9 @@ def _log_api_request(endpoint, params):
 flask_custom_config = mdb.get_config(config)
 for key in flask_custom_config['flask']:
     app.config[key] = flask_custom_config['flask'][key]
-# YAML parses an all-digit SECRET_KEY as int; Flask requires str/bytes.
-if not isinstance(app.config.get('SECRET_KEY'), (str, bytes)):
-    app.config['SECRET_KEY'] = str(app.config['SECRET_KEY'])
+# Cookie/session policy and SECRET_KEY as str (YAML parses an all-digit key as
+# int; Flask requires str/bytes).
+security.install(app, flask_custom_config, dev_server=__name__ == '__main__')
 
 
 def _okta_redirect_uri():
@@ -211,11 +238,9 @@ def _split_sql_statements(sql):
         c = sql[i]
         if quote is not None:
             buf.append(c)
-            if c == '\\' and quote in ("'", '"') and i + 1 < n:
-                # backslash escape inside a MySQL string literal
-                buf.append(sql[i + 1])
-                i += 2
-                continue
+            # ProxySQL's admin interface is SQLite: only a doubled delimiter
+            # escapes a quote and a backslash is an ordinary character, so
+            # '\' ends a literal (MySQL rules would hide what follows it).
             if c == quote:
                 if i + 1 < n and sql[i + 1] == quote:
                     # doubled delimiter ('' / "" / ``) is an escaped quote
@@ -273,7 +298,18 @@ def _is_read_only_sql(sql):
     statements = _split_sql_statements(sql)
     if len(statements) != 1:
         return False
-    return re.match(r'^\s*SELECT\b', statements[0], re.I) is not None
+    # Look for an export clause in the code only, not inside literals,
+    # quoted identifiers or comments (SELECT 'into outfile' is a read).
+    code = _SQL_QUOTED_OR_COMMENT.sub(' ', statements[0])
+    return bool(re.match(r'^\s*SELECT\b', statements[0], re.I)
+                and not re.search(r'\bINTO\s+(OUTFILE|DUMPFILE)\b', code, re.I))
+
+
+# String literals and quoted identifiers with SQLite escaping (doubled
+# delimiter only; ProxySQL's admin interface is SQLite) and comments, for
+# scanning SQL keywords outside them.
+_SQL_QUOTED_OR_COMMENT = re.compile(
+    r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|`(?:[^`]|``)*`|--[^\n]*|#[^\n]*|/\*.*?\*/", re.S)
 
 
 def login_required(f):
@@ -290,6 +326,8 @@ def login_required(f):
     """
     @wraps(f)
     def decorated_function(*args, **kwargs):
+        if session.get('logged_in') and not security.session_valid(_get_request_config()):
+            session.clear()
         if not session.get('logged_in'):
             flash('You must be logged in to access this page.', 'warning')
             return redirect(url_for('login'))
@@ -301,7 +339,7 @@ def admin_required(f):
     """Reject the readonly role with 403. Stack under ``@login_required``."""
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        if session.get('role') == 'readonly':
+        if session.get('role') != 'admin':
             abort(403)
         return f(*args, **kwargs)
     return decorated_function
@@ -329,18 +367,19 @@ def _requested_server(source):
 def _unknown_server_response(server):
     """JSON 400 for a server that is not configured, else None (the API
     counterpart of ``_require_known_server``)."""
+    g.target = server
     if server not in mdb.get_servers():
         return jsonify({'success': False, 'error': 'Invalid server'}), 400
     return None
 
 
-def _row_write_rejection(server, table):
+def _row_write_rejection(server, database, table):
     """Error response when a row API may not write ``table`` on ``server``
     (unknown server, read-only server/role, runtime_* table), else None."""
     rejection = _unknown_server_response(server)
     if rejection:
         return rejection
-    if mdb.get_read_only(server) or table.startswith('runtime_') or session.get('role') == 'readonly':
+    if not security.can_write(server) or table.lower().startswith('runtime_') or database != 'main':
         return jsonify({'success': False, 'error': 'table is read-only'}), 403
     return None
 
@@ -362,7 +401,7 @@ def _prime_session(server, database=None, table=None, refresh_dblist=False):
     g.nav_dblist = server_dbs
     g.nav_protocols = protocols
     g.nav_misc = cfg.get('misc') or {}
-    g.nav_history = [e['sql'] for e in mdb.load_query_history(server, limit=10)]
+    g.nav_history = [e['sql'] for e in history_store.load_query_history(server, limit=10)]
 
     # Drop any legacy bulky keys from older cookies to keep cookie size small.
     for stale_key in ('dblist', 'misc', 'history', 'servers', 'quick_query_protocols', 'sql'):
@@ -377,6 +416,8 @@ def _prime_session(server, database=None, table=None, refresh_dblist=False):
     if session.get('role') == 'readonly':
         read_only = True
     session['read_only'] = read_only
+    if read_only:
+        g.nav_misc = {'adhoc_report': g.nav_misc.get('adhoc_report', [])}
     if database is not None:
         session['database'] = database
     if table is not None:
@@ -427,12 +468,8 @@ def ensure_csrf_token():
 
 @app.before_request
 def csrf_protect():
-    """
-    Validate CSRF token for incoming POST requests (excluding the login endpoint) and abort with HTTP 403 on missing or invalid tokens.
-    
-    When the request method is POST and the endpoint is not 'login', this checks the `_csrf_token` form field or the `X-CSRF-Token` header against the `csrf_token` stored in the session; if the token is missing or does not match, the request is aborted with a 403 response.
-    """
-    if request.method == 'POST' and request.endpoint != 'login':
+    """Protect every form and JSON POST, including password login."""
+    if request.method == 'POST':
         token = (request.form.get('_csrf_token')
                  or request.headers.get('X-CSRF-Token'))
         expected = session.get('csrf_token')
@@ -472,6 +509,7 @@ def login():
     local_login_disabled = okta_cfg['disable_local_login']
 
     if request.method == 'POST':
+        security.login_allowed()  # 429 while over the failed-attempt limit
         if local_login_disabled:
             message = SSO_ERROR_MESSAGES['local_disabled']
         else:
@@ -482,17 +520,14 @@ def login():
             if (admin_user and admin_password
                     and hmac.compare_digest(str(admin_user).encode('utf-8'), user_b)
                     and hmac.compare_digest(str(admin_password).encode('utf-8'), pass_b)):
-                session.clear()
-                session['logged_in'] = True
-                session['role'] = 'admin'
+                security.sign_in(cfg, 'admin')
                 return redirect(url_for('render_list_dbs'))
             elif (readonly_user and readonly_password
                   and hmac.compare_digest(str(readonly_user).encode('utf-8'), user_b)
                   and hmac.compare_digest(str(readonly_password).encode('utf-8'), pass_b)):
-                session.clear()
-                session['logged_in'] = True
-                session['role'] = 'readonly'
+                security.sign_in(cfg, 'readonly')
                 return redirect(url_for('render_list_dbs'))
+            security.login_failed()
             message="Invalid credentials!"
     elif request.args.get('sso_error'):
         message = SSO_ERROR_MESSAGES.get(request.args['sso_error'], '')
@@ -506,8 +541,17 @@ def login():
                            okta_enabled=okta_cfg['enabled'],
                            local_login_disabled=local_login_disabled)
 
-@app.route('/logout')
+
+@app.route('/logout', methods=['GET', 'POST'])
 def logout():
+    """POST-only (with CSRF) so another site cannot sign the user out.
+
+    GET stays routed here only to answer 405: without it Werkzeug matches the
+    ``/<server>/`` catch-all and redirects ``GET /logout`` to ``/logout/``.
+    """
+    if request.method != 'POST':
+        abort(405)
+    g.actor = security.audit_identity()
     session.clear()
     return redirect(url_for('login'))
 
@@ -551,7 +595,10 @@ def okta_callback():
     Every failure redirects back to /login with a fixed sso_error code; the
     details are only logged server-side.
     """
-    okta_cfg = mdb.get_okta_config(mdb.get_config(config))
+    # One config snapshot for role mapping and the session stamp: a change
+    # made during the token exchange must invalidate this grant.
+    cfg = _get_request_config()
+    okta_cfg = mdb.get_okta_config(cfg)
     if not okta_cfg['enabled']:
         return redirect(url_for('login', sso_error='disabled'))
 
@@ -598,10 +645,7 @@ def okta_callback():
 
     # Fresh session before granting access (session-fixation defense); a new
     # csrf_token is minted by ensure_csrf_token on the next request.
-    session.clear()
-    session['logged_in'] = True
-    session['role'] = role
-    session['sso_user'] = claims.get('email') or claims.get('sub') or ''
+    security.sign_in(cfg, role, claims.get('email') or claims.get('sub'))
     return redirect(url_for('render_list_dbs'))
 
 
@@ -655,13 +699,25 @@ def render_show_table_content(server, database="main", table="global_variables")
     content = mdb.get_table_metadata(g.db, server, database, table)
     return render_template("show_table_info.html", content=content)
 
+@app.post('/api/sql_preview')
+@login_required
+def sql_preview():
+    """Classify editor SQL with the server's parser (the same statement
+    boundaries ProxySQL's SQLite admin will see): a single read-only SELECT
+    runs directly; LOAD/SAVE gets the production typed-name confirmation."""
+    sql = request.form.get("sql", "")
+    statements = _split_sql_statements(sql)
+    return jsonify(read_only=_is_read_only_sql(sql),
+                   load_save=any(re.match(r'^\s*(LOAD|SAVE)\b', s, re.I) for s in statements))
+
+
 @app.route('/<server>/<database>/<table>/sql/', methods=['POST'])
 @login_required
 def render_change(server, database, table):
     """
     Process an ad-hoc SQL statement submitted from the table view and render the table view with results.
     
-    Executes the submitted SQL: runs SELECT statements as queries and executes non-SELECT statements as changes. Updates session['sql']; when a non-SELECT statement succeeds and is not already present, appends it to the per-server query history stored in session and persists the entry. Read-only users are prevented from executing non-SELECT statements; in that case the current table content is rendered with an error message.
+    Executes the submitted SQL: runs SELECT statements as queries and executes non-SELECT statements as changes. Updates session['sql']; when a statement succeeds and is not already present, appends it to the per-server query history and persists the entry. Read-only users and read-only servers are prevented from executing non-SELECT statements; in that case the current table content is rendered with an error message.
     
     Returns:
         Rendered HTML for the table view (`show_table_info.html`) with `content`, `error`, and `message` provided to the template.
@@ -677,14 +733,16 @@ def render_change(server, database, table):
     _prime_session(server, database=database, table=table)
     submitted_sql = request.form.get("sql", "")
 
+    started = time.monotonic()
     select = _is_read_only_sql(submitted_sql)
+    g.failed = True
     # Non-SELECT statements are mutations: block them for read-only users and
     # read-only servers. The SQL editor only permits SELECTs in these cases,
     # and the form endpoint enforces it independently of the template.
     if not select:
         if session.get('role') == 'readonly':
             error = "Read-only user cannot execute non-SELECT statements"
-        elif mdb.get_read_only(server):
+        elif not security.can_write(server):
             error = "Server is read-only; only SELECT statements are allowed"
         if error:
             content = mdb.get_table_metadata(g.db, server, database, table)
@@ -715,14 +773,17 @@ def render_change(server, database, table):
     if ret:
         error = ret
     else:
-        message = "Success"
+        g.failed = False
+        elapsed = (time.monotonic() - started) * 1000
+        count = f"{len(content['rows'])} rows returned · " if select else ""
+        message = f"{count}{elapsed:.0f} ms"
     normalized_sql = submitted_sql.replace("\r\n", "\n").strip()
     if normalized_sql and normalized_sql not in g.nav_history and not error:
         g.nav_history.append(normalized_sql)
         g.nav_history = g.nav_history[-10:]
         user_label = session.get('sso_user') or session.get('role', 'admin')
         try:
-            mdb.append_query_history(server, normalized_sql, user_label)
+            history_store.append_query_history(server, normalized_sql, user_label)
         except (OSError, ValueError) as e:
             # The change itself succeeded; don't fail the page over history,
             # but say so — otherwise recording stops with no visible sign.
@@ -739,7 +800,7 @@ def render_change(server, database, table):
 def adhoc_report(server):
     _require_known_server(server)
     _prime_session(server)
-    adhoc_results = mdb.execute_adhoc_report(g.db, server)
+    adhoc_results = mdb.execute_adhoc_report(g.db, server, _is_read_only_sql)
     return render_template("show_adhoc_report.html", adhoc_results=adhoc_results)
 
 
@@ -773,7 +834,8 @@ def render_settings(action):
         with open(config, "r") as f:
             config_file_content = config_file_original = f.read()
     if action == 'save':
-        raw = request.form.get("settings", "")
+        # Browsers submit textarea text with CRLF line endings; store LF.
+        raw = request.form.get("settings", "").replace("\r\n", "\n")
         try:
             # Validates before writing; on failure nothing was written.
             _backup_and_write_config(raw)
@@ -783,6 +845,14 @@ def render_settings(action):
             # threw away everything the user had typed.
             config_file_content = raw
             save_error = str(e)
+            g.failed = True
+            with open(config, "r") as f:
+                config_file_original = f.read()
+        except config_store.Conflict:
+            config_file_content = raw
+            save_error = 'Configuration changed. Copy your edits and reload to compare.'
+            g.failed = True
+            g.conflict = True
             with open(config, "r") as f:
                 config_file_original = f.read()
     # Servers that exist only because of PROXYWEB_SERVERS (not in the file),
@@ -796,7 +866,15 @@ def render_settings(action):
     env_servers = [n for n in mdb.get_env_managed_servers() if n not in file_servers]
     return render_template("settings.html", config_file_content=config_file_content, message=message,
                            env_servers=env_servers, save_error=save_error,
-                           config_file_original=config_file_original), (400 if save_error else 200)
+                           config_file_original=config_file_original,
+                           # The revision of the exact text shown (not a re-read
+                           # that could already include another save); a rejected
+                           # save keeps the revision it was edited against.
+                           revision=(request.form.get('revision', '') if save_error
+                                     else g.get('revision') if action == 'save'
+                                     else config_store.revision(config_file_original, app.secret_key)),
+                           backups=[f.name for f in config_store.snapshots(config)]), (
+                               409 if g.get('conflict') else 400 if save_error else 200)
 
 
 @app.route('/settings/ui_save/', methods=['POST'])
@@ -818,6 +896,7 @@ def settings_ui_save():
         form_data = request.form.to_dict()
 
         existing_cfg = mdb.get_config(config, apply_env=False)
+        config_store.preserve_secrets(form_data, existing_cfg)
         existing_skip_vars = (existing_cfg.get('global') or {}).get('config_diff_skip_variable')
 
         # The Okta client_secret is never sent to the browser (settings_load_ui
@@ -844,7 +923,11 @@ def settings_ui_save():
             logging.error(f"settings_ui_save validation failed: {ve}")
             return jsonify({'success': False, 'error': str(ve)}), 400
 
-        return jsonify({'success': True, 'message': 'Settings saved successfully'})
+        return jsonify(success=True, revision=g.revision, message='Settings saved successfully')
+    except config_store.Conflict:
+        raise
+    except mdb.ConfigValidationError as exc:
+        return jsonify(success=False, error=str(exc)), 400
     except Exception as e:
         logging.exception(f"Error saving settings from UI: {e}")
         return jsonify({'success': False, 'error': _redacted_error()})
@@ -863,19 +946,9 @@ def settings_load_ui():
             - {'success': False, 'error': '<error message>'} on failure.
     """
     try:
-        # Read the file without env overrides: whatever the UI shows it saves
-        # back, and env-supplied servers/secrets must never land in config.yml.
-        config_data = mdb.get_config(config, apply_env=False)
-        # Never send the Okta client_secret to the browser. get_config returns
-        # a freshly parsed dict per call, so blanking it here is safe. The
-        # settings UI leaves the field blank and preserves the stored secret on
-        # save (see settings_ui_save). The raw YAML editor/export intentionally
-        # still shows the full file, same as admin_password.
-        auth = config_data.get('auth') if isinstance(config_data, dict) else None
-        if isinstance(auth, dict) and isinstance(auth.get('okta'), dict) \
-                and auth['okta'].get('client_secret'):
-            auth['okta'] = {**auth['okta'], 'client_secret': ''}
-        return jsonify({'success': True, 'config': config_data})
+        raw = Path(config).read_text()
+        cfg = config_store.masked(mdb.yaml.safe_load(raw))
+        return jsonify(success=True, config=cfg, revision=config_store.revision(raw, app.secret_key))
     except Exception as e:
         logging.exception(f"Error loading config for UI: {e}")
         return jsonify({'success': False, 'error': _redacted_error()})
@@ -893,13 +966,25 @@ def settings_export():
             - {'success': True, 'yaml': <str>} on success, where <str> is the config YAML, or
             - {'success': False, 'error': <str>} on failure, where <str> is the error message.
     """
+    # Export the file as written (comments kept), not the env-overridden view:
+    # an exported file may be imported straight back. ``?snapshot=<name>``
+    # returns one of the dated backups for the restore preview instead.
+    snapshot = request.args.get('snapshot')
+    path = Path(config)
+    if snapshot:
+        path = next((f for f in config_store.snapshots(config) if f.name == snapshot), None)
+        if path is None:
+            abort(404)
     try:
-        # Export the file as written, not the env-overridden view (see
-        # settings_load_ui): an exported file may be imported straight back.
-        config_data = mdb.get_config(config, apply_env=False)
-        yaml_content = mdb.dict_to_yaml(config_data)
+        raw = path.read_text()
+        if len(raw.encode()) > mdb.MAX_EXPORT:
+            return jsonify(success=False, error='Configuration exceeds export size limit.'), 413
         filename = f"config-{datetime.now().strftime('%Y%m%d-%H%M%S')}.yml"
-        return jsonify({'success': True, 'yaml': yaml_content, 'filename': filename})
+        # Always the live file's revision: a save made from a snapshot preview
+        # must still be checked against the current config.
+        current = raw if not snapshot else Path(config).read_text()
+        return jsonify(success=True, yaml=raw, filename=filename,
+                       revision=config_store.revision(current, app.secret_key))
     except Exception as e:
         logging.exception(f"Error exporting config: {e}")
         return jsonify({'success': False, 'error': _redacted_error()})
@@ -932,7 +1017,11 @@ def settings_import():
             logging.error(f"settings_import validation failed: {ve}")
             return jsonify({'success': False, 'error': str(ve)}), 400
 
-        return jsonify({'success': True, 'message': 'Configuration imported successfully'})
+        return jsonify(success=True, message='Configuration imported successfully')
+    except config_store.Conflict:
+        raise
+    except mdb.ConfigValidationError as exc:
+        return jsonify(success=False, error=str(exc)), 400
     except Exception as e:
         logging.exception(f"Error importing config: {e}")
         return jsonify({'success': False, 'error': _redacted_error()})
@@ -946,6 +1035,12 @@ def settings_test_connection():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({'success': False, 'error': 'Invalid request'}), 400
+    if not data.get('passwd'):
+        cfg = mdb.get_config(config, apply_env=False)
+        for dsn in config_store.dsn_list(cfg, data.get('server')):
+            if isinstance(dsn, dict) and all(str(dsn.get(k, '')) == str(data.get(k, '')) for k in ('host', 'port', 'user')):
+                data['passwd'] = dsn.get('passwd', '')
+                break
     result = mdb.test_server_connection(data)
     return jsonify(result)
 
@@ -983,7 +1078,10 @@ def get_config_diff(server):
     """
     _require_known_server(server)
     try:
+        version = config_store.revision(Path(config).read_text(), app.secret_key)
         diff_data = mdb.get_config_diff(server)
+        # Lets the skip-variable editor send If-Match on its config write.
+        diff_data['revision'] = version
         return jsonify({'success': True, 'diff': diff_data})
     except Exception as e:
         logging.exception(f"Error getting config diff: {e}")
@@ -1013,6 +1111,9 @@ def dump_database(server):
     try:
         sql_text = mdb.dump_database(g.db, server)
     except Exception as e:
+        g.failed = True
+        if isinstance(e, OverflowError):
+            return str(e), 413
         logging.exception(f"Error dumping database for server {server}: {e}")
         flash(f'Database dump failed: {_redacted_error()}', 'danger')
         return redirect(url_for('render_list_dbs'))
@@ -1065,6 +1166,10 @@ def update_config_skip_variables():
 
         logging.info(f"Updated config_diff_skip_variable: {skip_variables}")
         return jsonify({'success': True})
+    except config_store.Conflict:
+        raise
+    except mdb.ConfigValidationError as exc:
+        return jsonify(success=False, error=str(exc)), 400
     except Exception as e:
         logging.exception(f"Error updating config skip variables: {e}")
         return jsonify({'success': False, 'error': _redacted_error()})
@@ -1108,7 +1213,7 @@ def api_update_row():
         column_names = data['columnNames']
         row_data = data['data']
 
-        rejection = _row_write_rejection(server, table)
+        rejection = _row_write_rejection(server, database, table)
         if rejection:
             return rejection
 
@@ -1117,9 +1222,9 @@ def api_update_row():
             'PK Values': pk_values, 'Column Names': column_names, 'Row Data': row_data,
         })
 
-        result = mdb.update_row(g.db, server, database, table, pk_values, row_data)
+        result = mdb.update_row(g.db, server, database, table, pk_values, row_data, data.get('matchOriginal'))
         logging.debug(f"Update result: {result}")
-        return jsonify(result)
+        return jsonify(result), 409 if result.get('conflict') else 200
     except Exception as e:
         logging.exception(f"API error in update_row: {str(e)}")
         return jsonify({'success': False, 'error': _redacted_error()})
@@ -1155,7 +1260,7 @@ def api_delete_row():
         table = data['table']
         pk_values = data['pkValues']
 
-        rejection = _row_write_rejection(server, table)
+        rejection = _row_write_rejection(server, database, table)
         if rejection:
             return rejection
 
@@ -1164,9 +1269,9 @@ def api_delete_row():
             'PK Values': pk_values,
         })
 
-        result = mdb.delete_row(g.db, server, database, table, pk_values)
+        result = mdb.delete_row(g.db, server, database, table, pk_values, data.get('matchOriginal'))
         logging.debug(f"Delete result: {result}")
-        return jsonify(result)
+        return jsonify(result), 409 if result.get('conflict') else 200
     except Exception as e:
         logging.exception(f"API error in delete_row: {str(e)}")
         return jsonify({'success': False, 'error': _redacted_error()})
@@ -1197,7 +1302,7 @@ def api_insert_row():
         column_names = data['columnNames']
         row_data = data['data']
 
-        rejection = _row_write_rejection(server, table)
+        rejection = _row_write_rejection(server, database, table)
         if rejection:
             return rejection
 
@@ -1238,7 +1343,8 @@ def api_get_schema():
         database = request.args.get('database') or session.get('database', 'main')
 
         schema_info = mdb.get_table_schema(g.db, server, database, table_name)
-        return jsonify({'success': True, 'schema': schema_info})
+        return jsonify(success=True, schema=schema_info,
+                       primaryKeys=mdb.get_primary_key_columns(g.db, server, database, table_name))
     except Exception as e:
         logging.exception(f"Schema extraction error: {e}")
         return jsonify({'success': False, 'error': _redacted_error()})
@@ -1316,7 +1422,7 @@ def api_execute_proxysql_command():
         if rejection:
             return rejection
 
-        if mdb.get_read_only(server) or session.get('role') == 'readonly':
+        if not security.can_write(server):
             return jsonify({'success': False, 'error': 'Server is in read-only mode'}), 403
 
         # Execute the SQL commands
@@ -1352,7 +1458,7 @@ def query_history(server):
     """
     _require_known_server(server)
     _prime_session(server)
-    history = mdb.load_query_history(server)
+    history = history_store.load_query_history(server)
     history.reverse()
     return render_template("query_history.html", server=server, history=history)
 
@@ -1363,7 +1469,7 @@ def api_clear_query_history():
     """
     Clear the saved query history for a ProxySQL server and reset the in-session history.
     
-    Validates the provided server (from JSON 'server' field or session) and enforces that the server exists and the caller is not read-only. On success, clears the server's persisted query history via mdb.clear_query_history and sets session['history'] to an empty list.
+    Validates the provided server (from JSON 'server' field or session) and enforces that the server exists and the caller is not read-only. On success, clears the server's persisted query history via history_store.clear_query_history and sets session['history'] to an empty list.
     
     Returns:
     	JSON object indicating success or error. On success: {'success': True}. On invalid server: {'success': False, 'error': 'Invalid server'} with HTTP 400. If the caller or server is read-only: aborts with HTTP 403.
@@ -1373,9 +1479,9 @@ def api_clear_query_history():
     rejection = _unknown_server_response(server)
     if rejection:
         return rejection
-    if mdb.get_read_only(server) or session.get('role') == 'readonly':
+    if not security.can_write(server):
         abort(403)
-    mdb.clear_query_history(server)
+    history_store.clear_query_history(server)
     session.pop('history', None)
     return jsonify({'success': True})
 

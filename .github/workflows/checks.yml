@@ -1,0 +1,39 @@
+name: ProxyWeb checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: |
+          python -m pip install -r requirements.txt pip-audit playwright
+          python -m unittest discover -s test/unit
+          npm ci --ignore-scripts
+          npm run vendor
+          git diff --exit-code -- static/vendor
+          npm audit --audit-level=high
+          pip-audit -r requirements.txt
+      - run: docker build -t proxyweb-check .
+      - run: bash test/run_tests.sh --keep
+      - run: |
+          python test/browser.py
+      # A full user session with assertions per step; the screenshots are a
+      # visual record to skim for problems no assertion covers.
+      - run: python test/walkthrough.py
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: walkthrough-screenshots
+          path: test/log/walkthrough/
+          if-no-files-found: ignore
+      - if: always()
+        run: docker compose -f test/docker-compose.yml down --volumes

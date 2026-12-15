@@ -21,7 +21,6 @@ __license__ = "GPLv3"
 import mysql.connector
 import copy
 import errno
-import fcntl
 import logging
 import tempfile
 import os
@@ -36,11 +35,29 @@ from datetime import datetime, timezone
 _LOG_LEVEL = logging.DEBUG if os.environ.get('PROXYWEB_DEBUG', '0') == '1' else logging.INFO
 logging.basicConfig(level=_LOG_LEVEL, format='%(asctime)s - %(levelname)s - %(message)s', force=True)
 
-HISTORY_DIR = os.path.join(os.path.dirname(__file__), 'data', 'history')
+QUERY_TIMEOUT = int(os.getenv('PROXYWEB_QUERY_SECONDS', '30'))
+MAX_ROWS = int(os.getenv('PROXYWEB_RESULT_ROWS', '5000'))
+MAX_EXPORT = int(os.getenv('PROXYWEB_EXPORT_BYTES', '16777216'))
+if min(QUERY_TIMEOUT, MAX_ROWS, MAX_EXPORT) < 1:
+    raise ValueError('Query timeout, row and export limits must be positive')
+# Rows per server-side DataTables page; base.html clamps its page sizes to it.
+MAX_PAGE_ROWS = min(MAX_ROWS, 1000)
+
 
 # Servers (e.g. ProxySQL 3.x admin) that rejected SET @@session.autocommit —
 # the rejection happens on every connection, so warn only once per server.
 _autocommit_warned = set()
+
+
+def state_dir(create=True):
+    """Directory for mutable runtime state (login attempts, query history):
+    ``PROXYWEB_STATE_DIR``, else ``data/`` next to the code. Created private
+    (0700) unless ``create`` is false."""
+    directory = os.getenv("PROXYWEB_STATE_DIR",
+                          os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
+    if create:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+    return directory
 
 
 def atomic_write(path, content):
@@ -103,129 +120,6 @@ def atomic_write(path, content):
         except OSError:
             pass
         raise
-
-
-def _valid_history_server(server):
-    """
-    Determine whether a server name is safe to use as a filesystem path component.
-    
-    Logs a warning if the provided name is empty or contains path separators or traversal sequences.
-    
-    Returns:
-        True if the server name is non-empty and does not contain '/', '\\', or '..', False otherwise.
-    """
-    if not server or '/' in server or '\\' in server or '..' in server:
-        logging.warning(f"Invalid server name for history: {server}")
-        return False
-    return True
-
-
-# Oldest entries are dropped beyond this; every append rewrites the file.
-HISTORY_MAX_ENTRIES = 1000
-
-
-def _history_path(server):
-    return os.path.join(HISTORY_DIR, f'{server}.json')
-
-
-def _read_history_file(path, strict=False):
-    """Return the history list stored at ``path`` ([] if the file is missing).
-
-    An unreadable or malformed file yields [] with a warning — fine for
-    display — unless ``strict``, where it raises (OSError/ValueError): an
-    append must not rewrite the file from [] and wipe the existing history.
-    """
-    try:
-        with open(path, 'r') as f:
-            history = json.load(f)
-    except FileNotFoundError:
-        return []
-    except (OSError, ValueError) as e:
-        if strict:
-            raise
-        logging.warning("Unreadable history file %s, ignoring it: %s", path, e)
-        return []
-    if not isinstance(history, list):
-        if strict:
-            raise ValueError(f"History file {path} is not a JSON list")
-        logging.warning("History file %s is not a list, ignoring it", path)
-        return []
-    return history
-
-
-def append_query_history(server, sql, user='admin'):
-    """
-    Append a SQL query entry to the per-server JSON history file.
-
-    If `server` is invalid (fails validation), the function is a no-op. The
-    read-modify-write runs under an exclusive ``flock`` on ``<server>.lock`` so
-    concurrent gunicorn threads/workers cannot lose each other's entries, and
-    the file is replaced via atomic_write (a shared ``.tmp`` name used to let
-    two writers clobber each other's temp file). Only the newest
-    HISTORY_MAX_ENTRIES entries are kept.
-
-    Raises OSError/ValueError when the existing file cannot be read or is not a
-    JSON list, rather than overwriting it (a missing file starts a new history).
-
-    Parameters:
-        server (str): Server name used to select the history file (safe name required).
-        sql (str): The SQL statement to record.
-        user (str): Username associated with the query entry; defaults to 'admin'.
-    """
-    if not _valid_history_server(server):
-        return
-    os.makedirs(HISTORY_DIR, exist_ok=True)
-    path = _history_path(server)
-    entry = {"sql": sql, "timestamp": datetime.now().isoformat(), "user": user}
-    # Closing the lock file releases the flock.
-    with open(os.path.join(HISTORY_DIR, f'{server}.lock'), 'a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        history = _read_history_file(path, strict=True)
-        history.append(entry)
-        atomic_write(path, json.dumps(history[-HISTORY_MAX_ENTRIES:], indent=2))
-
-
-def load_query_history(server, limit=None):
-    """
-    Load stored query history for a server.
-
-    Returns the server's history entries in chronological order (oldest first, most recent last). If `limit` is provided, returns only the last `limit` entries. Returns an empty list when the server name is invalid, no history exists, or the file is unreadable or not a JSON list.
-
-    Parameters:
-        server (str): Server identifier (validated for safe file-path use).
-        limit (int | None): If set, return only the most recent `limit` entries.
-
-    Returns:
-        list: A list of history entry dictionaries (each typically contains keys such as `sql`, `ts`/`timestamp`, and `user`).
-    """
-    if not _valid_history_server(server):
-        return []
-    history = _read_history_file(_history_path(server))
-    if limit:
-        return history[-limit:]
-    return history
-
-
-def clear_query_history(server):
-    """
-    Remove the stored per-server query history file.
-    
-    Validates the provided server name; if valid and a history file exists for that server, deletes the file. If the server name is invalid or no history file exists, no action is taken.
-    
-    Parameters:
-        server (str): Server identifier used to locate the history file (filename is "<server>.json" in HISTORY_DIR).
-    """
-    if not _valid_history_server(server):
-        return
-    if not os.path.isdir(HISTORY_DIR):
-        return
-    path = _history_path(server)
-    # Same lock as append_query_history, or an append that had already read
-    # the file would write the old history back after the clear.
-    with open(os.path.join(HISTORY_DIR, f'{server}.lock'), 'a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if os.path.exists(path):
-            os.remove(path)
 
 
 # Dict keys matching these substrings (case-insensitive) get their values
@@ -414,6 +308,26 @@ _ENV_SERVER_DEFAULT_DSN = {
 }
 # Server names end up in URL paths and in env variable names.
 _ENV_SERVER_NAME_RE = re.compile(r'^[A-Za-z0-9_-]+$')
+# A name in config.yml also becomes a URL segment, a history file name, a
+# download file name and a YAML key, so it may not carry separators, quotes or
+# line breaks. Dots are allowed (hostname-like names) but not leading or doubled.
+SERVER_NAME_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}')
+# Top-level URL segments owned by ProxyWeb itself: /<server>/ must not shadow them.
+RESERVED_SERVER_NAMES = frozenset({'login', 'logout', 'settings', 'api', 'static', 'favicon.ico'})
+
+
+def check_server_name(name):
+    """Raise ConfigValidationError unless ``name`` is a usable server name."""
+    if not isinstance(name, str):
+        raise ConfigValidationError(
+            f"Server name {name!r} must be text: put it in quotes, e.g. \"{name}\"")
+    if not SERVER_NAME_RE.fullmatch(name) or '..' in name:
+        raise ConfigValidationError(
+            f"Invalid server name {name!r}: use up to 64 letters, digits, '_', '-' or '.', "
+            "starting with a letter, digit or '_'")
+    if name.lower() in RESERVED_SERVER_NAMES:
+        raise ConfigValidationError(
+            f"Server name {name!r} is reserved: it is a ProxyWeb page or path")
 # Invalid names already warned about; the list is re-read on every get_config().
 _env_server_names_warned = set()
 _env_bad_ports_warned = set()
@@ -427,7 +341,7 @@ def get_env_managed_servers():
         name = name.strip()
         if not name or name in names:
             continue
-        if not _ENV_SERVER_NAME_RE.match(name):
+        if not _ENV_SERVER_NAME_RE.match(name) or name.lower() in RESERVED_SERVER_NAMES:
             if name not in _env_server_names_warned:
                 _env_server_names_warned.add(name)
                 logging.warning("PROXYWEB_SERVERS: ignoring invalid server name %r", name)
@@ -446,12 +360,13 @@ def _apply_env_overrides(cfg, verbose=True):
         return cfg
     log = logging.info if verbose else logging.debug
 
-    # Auth credentials
+    # Auth credentials and the Flask signing key
     _ENV_AUTH_MAP = {
         'PROXYWEB_ADMIN_USER':       ('auth', 'admin_user'),
         'PROXYWEB_ADMIN_PASSWORD':    ('auth', 'admin_password'),
         'PROXYWEB_READONLY_USER':     ('auth', 'readonly_user'),
         'PROXYWEB_READONLY_PASSWORD': ('auth', 'readonly_password'),
+        'PROXYWEB_SECRET_KEY':        ('flask', 'SECRET_KEY'),
     }
     for env_key, (section, key) in _ENV_AUTH_MAP.items():
         value = os.environ.get(env_key)
@@ -565,24 +480,25 @@ def dict_to_yaml(data, indent=0, prev_key=None):
             if prev_key in subsection_breaks and key in subsection_breaks.get(prev_key, []):
                 yaml_str += "\n"
 
+            name = _yaml_key(key)
             if isinstance(value, list) and not value:
-                yaml_str += f"{indent_str}{key}: []\n"
+                yaml_str += f"{indent_str}{name}: []\n"
             elif isinstance(value, dict) and not value:
-                yaml_str += f"{indent_str}{key}: {{}}\n"
+                yaml_str += f"{indent_str}{name}: {{}}\n"
             elif isinstance(value, (dict, list)) and value:
-                yaml_str += f"{indent_str}{key}:\n"
+                yaml_str += f"{indent_str}{name}:\n"
                 yaml_str += dict_to_yaml(value, indent + 1, key)
             else:
-                yaml_str += f"{indent_str}{key}: {format_yaml_value(value)}\n"
+                yaml_str += f"{indent_str}{name}: {format_yaml_value(value)}\n"
     elif isinstance(data, list):
         for item in data:
             if isinstance(item, dict):
                 pairs = list(item.items())
                 if pairs:
                     first_key, first_val = pairs[0]
-                    yaml_str += f"{indent_str}- {first_key}: {format_yaml_value(first_val)}\n"
+                    yaml_str += f"{indent_str}- {_yaml_key(first_key)}: {format_yaml_value(first_val)}\n"
                     for key, val in pairs[1:]:
-                        yaml_str += f"{indent_str}  {key}: {format_yaml_value(val)}\n"
+                        yaml_str += f"{indent_str}  {_yaml_key(key)}: {format_yaml_value(val)}\n"
             else:
                 yaml_str += f"{indent_str}- {format_yaml_value(item)}\n"
     else:
@@ -608,6 +524,24 @@ def _yaml_double_quote(value):
 
 
 _YAML_RESERVED_WORDS = frozenset({'true', 'false', 'null', 'yes', 'no', 'on', 'off', '~'})
+
+
+def _reads_back_as_text(value):
+    """True when YAML reads the unquoted ``value`` back as that same string.
+
+    Numbers, octal/hex/sexagesimal forms and dates are not strings once
+    unquoted: a password ``0123`` would be saved as ``83`` and ``2024-01-05``
+    as a date, locking the admin out or breaking a DSN."""
+    try:
+        return yaml.safe_load(value) == value
+    except yaml.YAMLError:
+        return False
+
+
+def _yaml_key(key):
+    """A mapping key as YAML text; text keys that would not read back as
+    text (a server named ``123``) are quoted."""
+    return format_yaml_value(key) if isinstance(key, str) else str(key)
 
 
 def format_yaml_value(value):
@@ -642,7 +576,8 @@ def format_yaml_value(value):
         if (value != value.strip()
                 or value.startswith(('-', "'"))
                 or value.lower() in _YAML_RESERVED_WORDS
-                or any(char in value for char in special_chars)):
+                or any(char in value for char in special_chars)
+                or not _reads_back_as_text(value)):
             return _yaml_double_quote(value)
         return value
     if isinstance(value, list):
@@ -704,7 +639,7 @@ def validate_config_shape(cfg):
           - auth: 'admin_user', 'admin_password'
           - global: 'default_server'
           - flask: 'SECRET_KEY'
-          - servers: (must be a mapping)
+          - servers: (must be a mapping; names pass check_server_name)
           - misc: (must be a mapping)
     """
     if not isinstance(cfg, dict):
@@ -729,6 +664,16 @@ def validate_config_shape(cfg):
     # be supplied via PROXYWEB_OKTA_* env overrides instead of the file.
     if 'okta' in cfg['auth'] and not isinstance(cfg['auth']['okta'], dict):
         raise ConfigValidationError("Config section 'auth.okta' must be a mapping")
+    for name in cfg['servers']:
+        check_server_name(name)
+    # misc category names become element ids and JS identifiers in the UI.
+    for name in cfg['misc']:
+        if not MISC_KEY_RE.fullmatch(str(name)):
+            raise ConfigValidationError(
+                f"misc category {name!r} may only contain letters, digits and '_'")
+
+
+MISC_KEY_RE = re.compile(r'[A-Za-z0-9_]+')
 
 
 OKTA_DEFAULT_SCOPES = "openid profile email groups"
@@ -806,6 +751,7 @@ def _form_global_section(form_data, existing_skip_vars=None):
     section['read_only'] = _form_checkbox(form_data.get('global_read_only', ''))
     section['prod_warning'] = _form_checkbox(form_data.get('global_prod_warning', ''))
     section['filter_tables'] = _form_checkbox(form_data.get('global_filter_tables', ''))
+    section['prod_confirm_load_save'] = _form_checkbox(form_data.get('global_prod_confirm_load_save', ''))
 
     if 'global_sqlite_db_path' in form_data:
         section['sqlite_db_path'] = form_data['global_sqlite_db_path']
@@ -838,6 +784,9 @@ def _form_servers_section(form_data):
             continue
 
         server_config = {'dsn': []}
+        environment = form_data.get(f'server_{i}_environment')
+        if environment and environment != 'auto':
+            server_config['environment'] = environment
 
         dsn_count = int(form_data.get(f'server_{i}_dsn_count', 0))
         for j in range(dsn_count):
@@ -1052,7 +1001,7 @@ def db_connect(db, server, dictionary=True, force_reconnect=False):
         logging.debug(redact_sensitive(config))
         conn = mysql.connector.MySQLConnection()
         try:
-            conn.connect(**config, raise_on_warnings=True, get_warnings=True, connection_timeout=3)
+            conn.connect(**config, raise_on_warnings=True, get_warnings=True, connection_timeout=3, read_timeout=QUERY_TIMEOUT, write_timeout=QUERY_TIMEOUT)
         except mysql.connector.Error as err:
             # mysql-connector-python internally sends SET @@session.autocommit
             # during _post_connection().  ProxySQL 3.x admin rejects this.
@@ -1109,7 +1058,7 @@ def test_server_connection(dsn):
     try:
         try:
             conn.connect(host=host, port=port, user=user, passwd=passwd, db=db_name,
-                         raise_on_warnings=True, get_warnings=True, connection_timeout=3)
+                         raise_on_warnings=True, get_warnings=True, connection_timeout=3, read_timeout=QUERY_TIMEOUT, write_timeout=QUERY_TIMEOUT)
         except mysql.connector.Error as err:
             msg = str(err).lower()
             if "unknown global variable" in msg and "@@session.autocommit" in msg and conn.is_connected():
@@ -1467,7 +1416,7 @@ def _list_config_tables(query_db, server, hide_tables):
         if table in ['sqlite_sequence']:
             continue
         # Only include ProxySQL configuration tables
-        if any(table.startswith(prefix) for prefix in ['mysql_', 'pgsql_', 'admin_', 'global_', 'scheduler', 'restapi']):
+        if any(table.startswith(prefix) for prefix in ['mysql_', 'pgsql_', 'admin_', 'global_', 'proxysql_', 'scheduler', 'restapi']):
             tables_to_diff.append(table)
     return tables_to_diff
 
@@ -1734,7 +1683,7 @@ def get_table_metadata(db, server, database, table, server_side_threshold=1000):
             cur.execute(f"SELECT COUNT(*) FROM {qualified}")
             row_count = int(cur.fetchone()[0])
 
-            if row_count < server_side_threshold:
+            if row_count < server_side_threshold and row_count <= MAX_ROWS:
                 # Small table – fetch all rows inline (client-side mode)
                 cur.execute(f"SELECT * FROM {qualified} ORDER BY 1")
                 rows = cur.fetchall()
@@ -1770,8 +1719,7 @@ def get_table_content_paginated(db, server, database, table,
                                 search_value='',
                                 order_column=0, order_dir='asc'):
     """Return a page of rows for DataTables server-side processing."""
-    MAX_LENGTH = 1000
-    length = min(max(int(length), 1), MAX_LENGTH)
+    length = min(max(int(length), 1), MAX_PAGE_ROWS)
     start = max(int(start), 0)
     if order_dir not in ('asc', 'desc'):
         order_dir = 'asc'
@@ -1904,7 +1852,10 @@ def execute_adhoc_query(db, server, sql):
 
         db['cnf']['servers'][server]['cur'].execute(sql)
 
-        content['rows'] = db['cnf']['servers'][server]['cur'].fetchall()
+        content['rows'] = db['cnf']['servers'][server]['cur'].fetchmany(MAX_ROWS + 1)
+        if len(content['rows']) > MAX_ROWS:
+            _safe_close_conn(db, server)
+            raise ValueError(f'Result exceeds {MAX_ROWS} rows. Narrow the query or add LIMIT.')
         content['column_names'] = [i[0] for i in db['cnf']['servers'][server]['cur'].description or []]
 
         return content
@@ -1912,7 +1863,7 @@ def execute_adhoc_query(db, server, sql):
         _safe_close_conn(db, server)
         raise ValueError(e)
 
-def execute_adhoc_report(db, server):
+def execute_adhoc_report(db, server, is_read_only):
     """
     Run configured ad-hoc SQL reports for a server and collect their results.
     
@@ -1948,13 +1899,24 @@ def execute_adhoc_report(db, server):
             'rows': [],
             'column_names': [],
         }
+        if not is_read_only(item_sql):
+            result["error"] = "Reports require a single read-only SELECT."
+            adhoc_results.append(result)
+            continue
         # One broken report (e.g. a table missing on this ProxySQL version)
         # used to raise out of the loop and 500 the whole page; it now carries
         # its own error and the other reports still render.
         try:
             cur = db['cnf']['servers'][server]['cur']
             cur.execute(item_sql)
-            result['rows'] = cur.fetchall()
+            result['rows'] = cur.fetchmany(MAX_ROWS + 1)
+            if len(result['rows']) > MAX_ROWS:
+                result['rows'] = []
+                result['error'] = f'Report exceeds {MAX_ROWS} rows. Add LIMIT.'
+                _safe_close_conn(db, server)
+                db_connect(db, server=server, dictionary=False)
+                adhoc_results.append(result)
+                continue
             result['column_names'] = [i[0] for i in cur.description or []]
         except (mysql.connector.Error, mysql.connector.Warning) as e:
             logging.warning("Adhoc report %r failed on %s: %s", result['title'], server, e)
@@ -2022,6 +1984,14 @@ def _run_mysql_cli(server, binary, args, input_sql=None, timeout=30):
     cmd = [binary, '-h', str(dsn['host']), '-P', str(dsn['port']), '-u', str(dsn['user'])] + args
     env = os.environ.copy()
     env['MYSQL_PWD'] = str(dsn['passwd'])
+    if binary == 'mysqldump':
+        with tempfile.TemporaryFile() as output:
+            result = subprocess.run(cmd, stdout=output, stderr=subprocess.PIPE, env=env, timeout=timeout)
+            output.seek(0)
+            result.stdout = output.read(MAX_EXPORT + 1)
+            if len(result.stdout) > MAX_EXPORT:
+                raise OverflowError('Dump exceeds the configured export size limit.')
+            return result
     return subprocess.run(
         cmd,
         input=input_sql.encode('utf-8') if input_sql is not None else None,
@@ -2032,7 +2002,7 @@ def _run_mysql_cli(server, binary, args, input_sql=None, timeout=30):
     )
 
 
-def execute_change(db, server, sql):
+def execute_change(db, server, sql, check_match=False):
     """
     Execute a write (INSERT/UPDATE/DELETE, LOAD/SAVE, …) against ``server``.
 
@@ -2051,12 +2021,21 @@ def execute_change(db, server, sql):
     logging.debug("Executing change on %s: %s (%d bytes)", server,
                   _sql_operation(sql), len(sql))
     try:
-        proc = _run_mysql_cli(server, 'mysql', ['main'], input_sql=sql)
+        args = ['--binary-mode', 'main']
+        if check_match:
+            args.insert(0, '-vvv')
+        proc = _run_mysql_cli(server, 'mysql', args, input_sql=sql, timeout=QUERY_TIMEOUT)
+        if check_match and not proc.returncode:
+            # -vvv echoes the statement before its status, so a value in the
+            # SQL can contain a "Query OK" line: only the last one is real.
+            statuses = re.findall(rb'^Query OK, (\d+) rows? affected', proc.stdout, re.M)
+            if statuses and statuses[-1] == b'0':
+                return STALE_ROW
     except FileNotFoundError:
         logging.error("mysql CLI binary not found in PATH")
         return "ERROR: mysql client binary not found in PATH (install default-mysql-client)"
     except subprocess.TimeoutExpired:
-        logging.error("mysql CLI timed out after 30s for server %s", server)
+        logging.error("mysql CLI timed out after %ss for server %s", QUERY_TIMEOUT, server)
         return "ERROR: mysql command timed out"
     except (KeyError, IndexError, TypeError) as e:
         logging.error("No usable DSN for server %s: %r", server, e)
@@ -2482,7 +2461,7 @@ def _sql_literal(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def _pk_where(db, server, database, table, pk_values, extra_columns=()):
+def _pk_where(db, server, database, table, pk_values, extra_columns=(), match_original=False):
     """Build the WHERE clause that identifies one row by its primary key.
 
     Every caller-supplied column (``pk_values`` keys and ``extra_columns``) is
@@ -2511,6 +2490,10 @@ def _pk_where(db, server, database, table, pk_values, extra_columns=()):
         # zero rows. A key column that is really NULL must be sent as null.
         return None, f'Missing primary key column(s): {", ".join(missing)}'
 
+    if match_original:
+        if set(pk_values) != allowed_columns:
+            return None, 'Columns changed. Reload the table before editing.'
+        pk_cols = list(pk_values)
     conditions = [
         f"{_quote_ident(col)} IS NULL" if pk_values[col] is None
         else f"{_quote_ident(col)} = {_sql_literal(pk_values[col])}"
@@ -2522,17 +2505,23 @@ def _pk_where(db, server, database, table, pk_values, extra_columns=()):
 def _sql_operation(sql):
     """Leading keyword of ``sql`` (e.g. ``UPDATE``) — safe to log, unlike the SQL."""
     words = (sql or '').split(None, 1)
-    return words[0].upper() if words else '<empty>'
+    verb = words[0].upper() if words else ''
+    return verb if verb in {'INSERT','UPDATE','DELETE','LOAD','SAVE','SET','SELECT','REPLACE'} else 'OTHER'
 
 
-def _run_row_change(db, server, sql):
+STALE_ROW = 'Row changed or was removed. Reload the table to compare before retrying.'
+
+
+def _run_row_change(db, server, sql, check_match=False):
     """Execute a row mutation and wrap the outcome in the row-API result shape."""
     logging.debug("Row change on %s: %s", server, _sql_operation(sql))
-    error = execute_change(db, server, sql)
+    error = execute_change(db, server, sql, check_match=check_match)
+    if error == STALE_ROW:
+        return {'success': False, 'error': STALE_ROW, 'conflict': True}
     return {'success': not error, 'error': error or None}
 
 
-def update_row(db, server, database, table, pk_values, data):
+def update_row(db, server, database, table, pk_values, data, match_original=False):
     """
     Update the row identified by ``pk_values`` (every PK column; None matches
     IS NULL) with the ``data`` mapping (None sets NULL).
@@ -2541,7 +2530,7 @@ def update_row(db, server, database, table, pk_values, data):
         dict: ``{'success': bool, 'error': str | None}``.
     """
     try:
-        where, error = _pk_where(db, server, database, table, pk_values, extra_columns=data)
+        where, error = _pk_where(db, server, database, table, pk_values, extra_columns=data, match_original=match_original)
         if error:
             return {'success': False, 'error': error}
         if not data:
@@ -2549,13 +2538,13 @@ def update_row(db, server, database, table, pk_values, data):
         set_clause = ', '.join(f"{_quote_ident(col)} = {_sql_literal(val)}"
                                for col, val in data.items())
         return _run_row_change(db, server, "UPDATE {}.{} SET {} WHERE {}".format(
-            _quote_ident(database), _quote_ident(table), set_clause, where))
+            _quote_ident(database), _quote_ident(table), set_clause, where), match_original)
     except Exception as e:
         logging.error(f"Error in update_row: {e}")
         return {'success': False, 'error': str(e)}
 
 
-def delete_row(db, server, database, table, pk_values):
+def delete_row(db, server, database, table, pk_values, match_original=False):
     """
     Delete the row identified by ``pk_values`` (every PK column; None matches
     IS NULL). Tables without a primary key match on the columns sent.
@@ -2564,11 +2553,11 @@ def delete_row(db, server, database, table, pk_values):
         dict: ``{'success': bool, 'error': str | None}``.
     """
     try:
-        where, error = _pk_where(db, server, database, table, pk_values)
+        where, error = _pk_where(db, server, database, table, pk_values, match_original=match_original)
         if error:
             return {'success': False, 'error': error}
         return _run_row_change(db, server, "DELETE FROM {}.{} WHERE {}".format(
-            _quote_ident(database), _quote_ident(table), where))
+            _quote_ident(database), _quote_ident(table), where), match_original)
     except Exception as e:
         logging.error(f"Error in delete_row: {e}")
         return {'success': False, 'error': str(e)}

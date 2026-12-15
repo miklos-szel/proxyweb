@@ -128,6 +128,7 @@
 
     .alert-info-custom code {
         background: rgba(0,0,0,0.06);
+        color: #9d1d5a; /* Bootstrap's pink is 3.4:1 on this background; this is 5.8:1 */
         padding: 0.1rem 0.35rem;
         border-radius: 3px;
         font-size: 0.85rem;
@@ -227,15 +228,16 @@
         <div class="login-body">
             {% if not local_login_disabled %}
             <form method="post">
+                <input type="hidden" name="_csrf_token" value="{{ session.get('csrf_token', '') }}">
                 <div class="form-floating mb-3">
-                    <input type="text" class="form-control" id="username" name="username" placeholder=" " required autofocus>
+                    <input type="text" class="form-control" id="username" name="username" autocomplete="username" placeholder=" " required autofocus>
                     <label for="username">
                         <i class="fas fa-user me-2"></i>Username
                     </label>
                 </div>
 
                 <div class="form-floating mb-4">
-                    <input type="password" class="form-control" id="password" name="password" placeholder=" " required>
+                    <input type="password" class="form-control" id="password" name="password" autocomplete="current-password" placeholder=" " required>
                     <label for="password">
                         <i class="fas fa-lock me-2"></i>Password
                     </label>

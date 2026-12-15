@@ -5,6 +5,7 @@ persistence of the auth.okta config block."""
 
 import os
 import unittest
+from testlib import csrf_for
 from urllib.parse import urlsplit, parse_qs
 
 import requests
@@ -45,6 +46,14 @@ class _OktaConfigMixin:
         okta.update(self.okta_overrides)
         cfg.setdefault("auth", {})["okta"] = okta
         self._save_yaml(yaml.safe_dump(cfg, default_flow_style=False))
+        self.renew_admin(okta.get("disable_local_login"))
+
+    def renew_admin(self, sso_only=False):
+        if sso_only:
+            self.s.session, _ = self.run_flow(f"&mock_groups={ADMIN_GROUP}")
+            self.s.get("/settings/edit/")
+        else:
+            self.s.login()
 
     def tearDown(self):
         if hasattr(self, "_original_yaml"):
@@ -133,6 +142,7 @@ class TestOktaDisabled(unittest.TestCase):
             self.assertNotIn("/login", page.url,
                              "password login was locked out although okta is disabled")
         finally:
+            s.login()
             s.session.post(
                 f"{BASE_URL}/settings/save/",
                 data={"settings": original, "_csrf_token": s.csrf_token},
@@ -332,7 +342,7 @@ class TestOktaDisableLocalLogin(_OktaConfigMixin, unittest.TestCase):
     def test_password_post_rejected(self):
         sess = requests.Session()
         sess.post(f"{BASE_URL}/login",
-                  data={"username": USERNAME, "password": PASSWORD},
+                  data={"_csrf_token": csrf_for(sess), "username": USERNAME, "password": PASSWORD},
                   timeout=10)
         page = sess.get(f"{BASE_URL}/", timeout=10)
         self.assertIn("/login", page.url,
@@ -399,6 +409,7 @@ class TestOktaSettingsPersistence(_OktaConfigMixin, unittest.TestCase):
         body = resp.json()
         self.assertTrue(body.get("success"), f"ui_save failed: {body.get('error')}")
 
+        self.renew_admin(bool(form.get("auth_okta_disable_local_login")))
         saved = yaml.safe_load(self.s.get("/settings/export/").json()["yaml"])
         okta = saved["auth"].get("okta")
         self.assertIsNotNone(okta, "ui_save dropped auth.okta")
@@ -433,6 +444,7 @@ class TestOktaSettingsPersistence(_OktaConfigMixin, unittest.TestCase):
         body = resp.json()
         self.assertTrue(body.get("success"), f"ui_save failed: {body.get('error')}")
 
+        self.renew_admin(bool(form.get("auth_okta_disable_local_login")))
         saved = yaml.safe_load(self.s.get("/settings/export/").json()["yaml"])
         okta = saved["auth"].get("okta")
         self.assertIsNotNone(okta, "ui_save dropped auth.okta")
@@ -452,6 +464,7 @@ class TestOktaSettingsPersistence(_OktaConfigMixin, unittest.TestCase):
         }
         resp = self.s.post_form("/settings/ui_save/", form)
         self.assertTrue(resp.json().get("success"))
+        self.renew_admin(bool(form.get("auth_okta_disable_local_login")))
         saved = yaml.safe_load(self.s.get("/settings/export/").json()["yaml"])
         self.assertNotIn("okta", saved["auth"])
 

@@ -6,6 +6,9 @@
 // All mutable page state in one place
 const formState = {
     configData: {},
+    revision: null,
+    uiEdits: 0,              // bumped on every structured-form edit
+    rawEdits: 0,             // bumped on every raw YAML edit
     serverCount: 0,
     nextServerIndex: 0,      // monotonically increasing; never decremented
     nextDsnIndex: {},        // per serverIndex; never decremented
@@ -49,19 +52,39 @@ document.addEventListener('DOMContentLoaded', function() {
 });
 
 /**
+ * Record a user edit made by a structural control (add/remove server, DSN,
+ * hide-table, skip-variable or misc entry). Typing is counted by the input
+ * listeners; these controls change the DOM without any input event, so they
+ * must bump uiEdits too, or a reload in flight would restore the old state
+ * over them. Form population never calls this.
+ */
+function markUiDirty() {
+    formState.dirty = true;
+    formState.uiEdits++;
+}
+
+/**
  * Warn before leaving the page with unsaved edits. The flag is set by user
  * input on either editor and cleared on save, reset, and import.
  */
 function setupDirtyTracking() {
     const uiForm = document.getElementById('settings-form');
     if (uiForm) {
-        uiForm.addEventListener('input', () => { formState.dirty = true; });
-        uiForm.addEventListener('change', () => { formState.dirty = true; });
+        uiForm.addEventListener('input', event => {
+            if (event.target.id === 'theme') return;
+            formState.dirty = true;
+            formState.uiEdits++;
+            const section = event.target.closest('.ui-editor-section');
+            if (section) section.dataset.changed = 'true';
+        });
+        uiForm.addEventListener('change', event => {
+            if (event.target.id !== 'theme') { formState.dirty = true; formState.uiEdits++; }
+        });
     }
     const rawTextarea = document.getElementById('settings-raw');
     if (rawTextarea) {
-        rawTextarea.addEventListener('input', () => { formState.dirty = true; formState.rawDirty = true; });
-        rawTextarea.addEventListener('change', () => { formState.dirty = true; formState.rawDirty = true; });
+        rawTextarea.addEventListener('input', () => { formState.dirty = true; formState.rawDirty = true; formState.rawEdits++; });
+        rawTextarea.addEventListener('change', () => { formState.dirty = true; formState.rawDirty = true; formState.rawEdits++; });
     }
 
     // Submitting the raw YAML form is a save — don't block the navigation
@@ -106,11 +129,17 @@ function togglePasswordVisibility(inputId, button) {
  * On success, stores the loaded configuration in the module-level state and updates the form to reflect it.
  * On failure, updates the UI with an error status indicating the configuration could not be loaded.
  */
-function loadConfig() {
+function loadConfig(keepEditsSince = null) {
     fetch('/settings/load_ui/')
         .then(jsonOrThrow)
         .then(data => {
             if (data.success) {
+                // Edits made while this reload was in flight win. Then the form
+                // stays on the state it was edited from, so it keeps the revision
+                // it was loaded or saved with: a later save must not pair a
+                // newer revision with settings that do not include that revision.
+                if (keepEditsSince !== null && formState.uiEdits !== keepEditsSince) return;
+                formState.revision = data.revision;
                 formState.configData = data.config;
                 populateForm(data.config);
             }
@@ -139,6 +168,7 @@ function populateForm(config) {
     document.getElementById('global_read_only').checked = false;
     document.getElementById('global_prod_warning').checked = true;
     document.getElementById('global_filter_tables').checked = false;
+    document.getElementById('global_prod_confirm_load_save').checked = true;
     document.getElementById('global_hide_tables_container').innerHTML = '';
     const skipVarsContainer = document.getElementById('global_skip_variables_container');
     if (skipVarsContainer) skipVarsContainer.innerHTML = '';
@@ -162,6 +192,10 @@ function populateForm(config) {
 
         if (typeof global.filter_tables !== 'undefined') {
             document.getElementById('global_filter_tables').checked = Boolean(global.filter_tables);
+        }
+
+        if (typeof global.prod_confirm_load_save !== 'undefined') {
+            document.getElementById('global_prod_confirm_load_save').checked = Boolean(global.prod_confirm_load_save);
         }
 
         if (global.hide_tables && Array.isArray(global.hide_tables)) {
@@ -214,17 +248,11 @@ function populateForm(config) {
             document.getElementById('auth_admin_user').value = auth.admin_user;
         }
 
-        if (auth.admin_password) {
-            document.getElementById('auth_admin_password').value = auth.admin_password;
-        }
 
         if (auth.readonly_user) {
             document.getElementById('auth_readonly_user').value = auth.readonly_user;
         }
 
-        if (auth.readonly_password) {
-            document.getElementById('auth_readonly_password').value = auth.readonly_password;
-        }
 
         if (auth.okta) {
             const okta = auth.okta;
@@ -273,7 +301,9 @@ function populateForm(config) {
         miscContainer.innerHTML = ''; // Clear existing content
 
         const standardTypes = ['update_config', 'adhoc_report'];
-        const existingTypes = Object.keys(misc).filter(k => Array.isArray(misc[k]));
+        // Category names become element ids and handler arguments below; the
+        // server only accepts identifiers, so skip anything else (hand edits).
+        const existingTypes = Object.keys(misc).filter(k => Array.isArray(misc[k]) && /^[A-Za-z0-9_]+$/.test(k));
         const allTypes = [...new Set([...existingTypes, ...standardTypes])];
 
         allTypes.forEach(miscType => {
@@ -325,7 +355,7 @@ function createMiscSection(miscType) {
             <i class="${icon}"></i> ${label}
         </label>
         <div id="misc_${miscType}_container"></div>
-        <button type="button" class="btn btn-outline-primary btn-sm" onclick="addMiscCommand('${miscType}', null, true)" style="margin-top: 0.5rem;">
+        <button type="button" class="btn btn-outline-primary btn-sm" onclick="addMiscCommand(${escapeHtmlAttr(JSON.stringify(miscType))}, null, true)" style="margin-top: 0.5rem;">
             <i class="fas fa-plus"></i> Add Item
         </button>
     `;
@@ -355,15 +385,47 @@ function switchMode(mode, reload = true) {
         btnRawYaml.classList.add('active');
         btnUiEditor.classList.remove('active');
         if (!reload || formState.rawDirty) return;
-        // Refresh the textarea with the current saved config
+        // Refresh the textarea (and the revision it is saved against) with
+        // the current saved config
         fetch('/settings/export/')
             .then(jsonOrThrow)
             .then(data => {
-                if (data.success) {
-                    document.getElementById('settings-raw').value = data.yaml;
+                // Edits typed while the request was in flight win.
+                if (data.success && !formState.rawDirty) {
+                    const editor = document.getElementById('settings-raw');
+                    editor.value = data.yaml;
+                    editor.form.elements.revision.value = data.revision;
                 }
             });
     }
+}
+
+/**
+ * Load a dated backup into the raw YAML editor for review. Nothing is
+ * written until the user saves; the save is still checked against the
+ * revision of the live file.
+ */
+function previewBackup(snapshot) {
+    const load = async () => {
+        const edits = formState.rawEdits;
+        try {
+            const response = await fetch('/settings/export/?snapshot=' + encodeURIComponent(snapshot));
+            const data = await jsonOrThrow(response);
+            if (formState.rawEdits !== edits) {
+                showNotification('The YAML changed while the backup was loading; your edits were kept.', 'warning');
+                return;
+            }
+            const editor = document.getElementById('settings-raw');
+            editor.value = data.yaml;
+            editor.form.elements.revision.value = data.revision;
+            switchMode('raw', false);
+            formState.rawDirty = true;
+            formState.dirty = true;
+        } catch (e) { showNotification(e.message, 'error'); }
+    };
+    if (!formState.rawDirty) return load();
+    confirmAction('Replace unsaved YAML edits?',
+        'Previewing ' + snapshot + ' replaces the unsaved text in the raw editor.', 'Preview backup', load);
 }
 
 /**
@@ -392,7 +454,7 @@ function addServer(serverName = '', serverData = null, markDirty = false) {
     const container = document.getElementById('servers_container');
     const serverIndex = formState.nextServerIndex++;
     formState.serverCount++;
-    if (markDirty) formState.dirty = true;
+    if (markDirty) markUiDirty();
 
     const serverCard = document.createElement('div');
     serverCard.className = 'server-card';
@@ -418,6 +480,12 @@ function addServer(serverName = '', serverData = null, markDirty = false) {
         </div>
 
         <div class="form-group">
+            <input type="hidden" name="server_${serverIndex}_source" value="${escapeHtmlAttr(serverName || '')}">
+            <label for="server_${serverIndex}_environment">Environment</label>
+            <select class="form-select mb-2" id="server_${serverIndex}_environment" name="server_${serverIndex}_environment">
+                <option value="auto">Detect from name</option><option value="production">Production</option>
+                <option value="staging">Staging</option><option value="test">Test</option><option value="development">Development</option>
+            </select>
             <label for="server_${serverIndex}_name">Server Name</label>
             <input type="text" id="server_${serverIndex}_name" name="server_${serverIndex}_name"
                    class="form-control" placeholder="proxysql" value="${escapeHtmlAttr(serverName || '')}" />
@@ -469,6 +537,7 @@ function addServer(serverName = '', serverData = null, markDirty = false) {
     if (serverData) {
         document.getElementById(`server_${serverIndex}_name`).value = serverName;
 
+        document.getElementById(`server_${serverIndex}_environment`).value = serverData.environment || 'auto';
         if (serverData.read_only !== undefined) {
             document.getElementById(`server_${serverIndex}_read_only_override`).checked = serverData.read_only;
         }
@@ -507,7 +576,7 @@ function removeServer(serverId) {
     if (serverCard) {
         serverCard.remove();
         formState.serverCount--;
-        formState.dirty = true;
+        markUiDirty();
         // formState.nextServerIndex is not decremented; server_count input keeps the
         // highest-ever-assigned index + 1 so the backend's range() covers all
         // remaining entries even when they are non-sequential
@@ -523,6 +592,9 @@ function testServerConnection(serverIndex, button) {
         host: getVal('host'),
         port: getVal('port') || '6032',
         user: getVal('user'),
+        // Stored passwords are keyed by the saved name, which a rename changes.
+        server: (document.querySelector(`[name="server_${serverIndex}_source"]`) || {}).value
+            || document.getElementById(`server_${serverIndex}_name`).value,
         passwd: (document.getElementById(`server_${serverIndex}_dsn_0_passwd`) || {}).value || '',
         db: getVal('db') || 'main',
     };
@@ -603,8 +675,8 @@ function addDSN(serverIndex, dsnData = null, dsnIndex = null) {
             <div class="col-md-6">
                 <div class="form-group">
                     <label for="server_${serverIndex}_dsn_${index}_port">Port</label>
-                    <input type="text" id="server_${serverIndex}_dsn_${index}_port" name="server_${serverIndex}_dsn_${index}_port"
-                           class="form-control" placeholder="16032" />
+                    <input id="server_${serverIndex}_dsn_${index}_port" name="server_${serverIndex}_dsn_${index}_port"
+                           class="form-control" type="number" min="1" max="65535" placeholder="6032" />
                 </div>
             </div>
         </div>
@@ -622,7 +694,7 @@ function addDSN(serverIndex, dsnData = null, dsnIndex = null) {
                     <label for="server_${serverIndex}_dsn_${index}_passwd">Password</label>
                     <div class="input-group">
                         <input type="password" id="server_${serverIndex}_dsn_${index}_passwd" name="server_${serverIndex}_dsn_${index}_passwd"
-                               class="form-control" placeholder="********" />
+                               class="form-control" placeholder="Unchanged if blank" autocomplete="new-password" />
                         <button type="button" class="btn btn-outline-secondary" onclick="togglePasswordVisibility('server_${serverIndex}_dsn_${index}_passwd', this)" aria-label="Toggle password visibility" title="Show/hide password">
                             <i class="fas fa-eye"></i>
                         </button>
@@ -699,7 +771,7 @@ function addHideTable(section, value = '', markDirty = false) {
         formState.nextHideTableIndex[section] = 0;
     }
     const index = formState.nextHideTableIndex[section]++;
-    if (markDirty) formState.dirty = true;
+    if (markDirty) markUiDirty();
 
     const item = document.createElement('div');
     item.className = 'array-item';
@@ -719,7 +791,7 @@ function addGlobalSkipVariable(value = '', markDirty = false) {
     if (!container) return;
 
     const index = formState.nextSkipVarIndex++;
-    if (markDirty) formState.dirty = true;
+    if (markDirty) markUiDirty();
 
     const item = document.createElement('div');
     item.className = 'array-item';
@@ -736,7 +808,7 @@ function addGlobalSkipVariable(value = '', markDirty = false) {
 
 function removeArrayItem(button) {
     button.parentElement.remove();
-    formState.dirty = true;
+    markUiDirty();
 }
 
 function addMiscCommand(type, data = null, markDirty = false) {
@@ -753,7 +825,7 @@ function addMiscCommand(type, data = null, markDirty = false) {
 
     const index = formState.nextMiscIndex[type]++;
     formState.miscCount[type]++;
-    if (markDirty) formState.dirty = true;
+    if (markDirty) markUiDirty();
 
     // Create hidden counter if it doesn't exist
     let counter = document.getElementById(`misc_${type}_count`);
@@ -788,7 +860,7 @@ function addMiscCommand(type, data = null, markDirty = false) {
                       class="form-control" placeholder="SQL command or query" rows="3"></textarea>
         </div>
 
-        <button type="button" class="array-item-remove" onclick="removeMiscCommand(this, '${type}')" aria-label="Remove item">
+        <button type="button" class="array-item-remove" onclick="removeMiscCommand(this, ${escapeHtmlAttr(JSON.stringify(type))})" aria-label="Remove item">
             <i class="fas fa-times"></i>
         </button>
     `;
@@ -818,7 +890,7 @@ function addMiscCommand(type, data = null, markDirty = false) {
 function removeMiscCommand(button, type) {
     button.parentElement.remove();
     formState.miscCount[type]--;
-    formState.dirty = true;
+    markUiDirty();
     // formState.nextMiscIndex[type] is not decremented; the hidden counter keeps the
     // highest-ever-assigned index + 1 so the backend's range() covers all
     // remaining entries even when they are non-sequential
@@ -832,7 +904,11 @@ function setupFormHandlers() {
     if (form) {
         form.addEventListener('submit', function(e) {
             e.preventDefault();
-            saveSettings();
+            if (!formState.revision) return showNotification('Reload settings before saving.', 'error');
+            const groups = [...form.querySelectorAll('.ui-editor-section')].filter(section =>
+                section.dataset.changed).map(section => section.querySelector('h4')?.innerText.trim());
+            confirmAction('Save configuration?', 'Review changes in ' + (groups.join(', ') || 'server or list settings') +
+                '. Authentication changes require signing in again.', 'Save', saveSettings);
         });
     }
 }
@@ -846,6 +922,10 @@ function setupFormHandlers() {
 function saveSettings() {
     const form = document.getElementById('settings-form');
     const formData = new FormData(form);
+    // The edit count the submitted values correspond to; anything counted
+    // after this was typed while the request was pending.
+    const editsAtSubmit = formState.uiEdits;
+    formData.set('revision', formState.revision);
     const submitBtn = form.querySelector('button[type="submit"]');
 
     setButtonLoading(submitBtn, true);
@@ -860,8 +940,18 @@ function saveSettings() {
     .then(jsonOrThrow)
     .then(data => {
         if (data.success) {
-            formState.dirty = false;
             formState.rawDirty = false;
+            formState.revision = data.revision;
+            if (formState.uiEdits === editsAtSubmit) {
+                formState.dirty = false;
+                // Reload to clear the password fields and refresh the form.
+                loadConfig(editsAtSubmit);
+            } else {
+                // Edited while saving: keep those edits and leave the form
+                // unsaved. The revision is that of our own save, which they
+                // were made on top of, so saving them again is checked against it.
+                formState.dirty = true;
+            }
             showSaveStatus('success', 'Success!', 'Your settings have been saved successfully');
         } else {
             showSaveStatus('error', 'Error', data.error || 'Failed to save settings');
@@ -959,6 +1049,10 @@ function importConfig() {
 
     const formData = new FormData();
     formData.append('yaml_content', yamlContent);
+    // No revision loaded (e.g. the editor could not parse a broken file):
+    // send none rather than the text "null", which the server would answer
+    // with a 409. Importing is how a broken file gets replaced.
+    if (formState.revision) formData.set('revision', formState.revision);
 
     const importBtn = document.getElementById('importConfirmBtn');
     setButtonLoading(importBtn, true);

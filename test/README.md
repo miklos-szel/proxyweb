@@ -1,7 +1,12 @@
 # ProxyWeb Integration Tests
 
 This directory contains a Docker Compose stack and a Python integration test
-suite that exercise ProxyWeb against a real ProxySQL + MySQL backend.
+suite that exercise ProxyWeb against ProxySQL with MySQL and PostgreSQL backends and mock Okta.
+
+**Use a disposable checkout and an isolated Docker Compose project.** These tests
+change settings, history and database rows. The runner removes the project's
+existing containers and volumes at startup. Host ports bind to loopback.
+Never point the suite at a live instance.
 
 ## Stack layout
 
@@ -53,6 +58,50 @@ make test
 bash run_tests.sh
 ```
 
+## Browser and accessibility checks
+
+Run these commands from the **repository root** with Node, npm and an active Python virtual environment.
+Use the bundled fixture credentials. The browser test expects the default test server names and data.
+
+```bash
+export COMPOSE_PROJECT_NAME=proxyweb-tests
+npm ci --ignore-scripts
+python -m pip install playwright
+bash test/run_tests.sh --keep
+python test/browser.py
+docker compose -f test/docker-compose.yml down --volumes
+```
+
+If a check fails, collect the logs before running the final cleanup command.
+The checks drive the installed Google Chrome through Playwright's `chrome`
+channel, so no browser download is needed. Set `PLAYWRIGHT_CHANNEL` (for
+example `chromium` after `python -m playwright install chromium`) to use
+another one. The suite runs at 390 and 1440 pixels. It checks keyboard
+cancellation and focus return, the formatted SQL review dialog, the typed
+server name for LOAD/SAVE on a production server (and its setting), Reset
+columns, masked settings, themes, mobile overflow and configuration
+comparisons. It also runs axe on six screens.
+Manual keyboard and screen reader checks are still useful.
+
+## Walkthrough
+
+`test/walkthrough.py` walks through a whole session the way a user would:
+sign in, browse and search a table, hide and reset columns, edit a row, run
+and review SQL, LOAD to runtime, compare layers, switch to the PostgreSQL
+server, settings in the dark theme, query history and sign out. It asserts
+every step and saves one screenshot per step to `test/log/walkthrough/` (CI
+uploads them as the `walkthrough-screenshots` artifact). Skim them: they
+catch problems no assertion looks for, which is how the navbar overflow, the
+unreadable dark headers and the stale breadcrumb were found.
+
+```bash
+python test/walkthrough.py                        # with the test stack running
+python test/walkthrough.py --video demo.mp4       # narrated recording (needs ffmpeg)
+```
+
+It edits mysql3's comment and resets `proxysql_mysql`'s query history, and
+restores or reseeds both. Never point it at a live instance.
+
 ## Makefile targets
 
 | Target          | Description                                              |
@@ -76,7 +125,7 @@ pip3 install -r requirements.txt
 python3 test_proxyweb.py
 ```
 
-Point the tests at a different ProxyWeb instance:
+To use a different isolated fixture instance, set the URL when starting the tests.
 
 ```bash
 PROXYWEB_URL=http://myhost:5000 python3 test_proxyweb.py

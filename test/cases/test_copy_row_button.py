@@ -150,6 +150,10 @@ class TestCopyRowButtonShippedToAllTables(unittest.TestCase):
         ("disk",   "mysql_servers"),
     ]
 
+    def page_source(self, resp):
+        self.assertIn('src="/static/js/table.js"', resp.text)
+        return resp.text + self.pw.get('/static/js/table.js').text
+
     def setUp(self):
         self.pw = ProxyWebSession()
         self.pw.login(USERNAME, PASSWORD)
@@ -175,9 +179,9 @@ class TestCopyRowButtonShippedToAllTables(unittest.TestCase):
             with self.subTest(database=database, table=table):
                 resp = self.pw.get(f"/{SERVER}/{database}/{table}/")
                 self.assertEqual(resp.status_code, 200)
-                self._assert_copy_machinery(resp.text, f"{database}/{table}")
+                self._assert_copy_machinery(self.page_source(resp), f"{database}/{table}")
                 self._assert_table_name_global(
-                    resp.text, table, f"{database}/{table}")
+                    self.page_source(resp), table, f"{database}/{table}")
 
 
 class TestCopyRowButtonAvailableToReadonlyUser(unittest.TestCase):
@@ -186,6 +190,10 @@ class TestCopyRowButtonAvailableToReadonlyUser(unittest.TestCase):
     RO_USER = "readonly"
     RO_PASS = "readonly42"
 
+    def page_source(self, resp):
+        self.assertIn('src="/static/js/table.js"', resp.text)
+        return resp.text + self.pw.get('/static/js/table.js').text
+
     def setUp(self):
         self.pw = ProxyWebSession()
         self.pw.login(self.RO_USER, self.RO_PASS)
@@ -193,20 +201,20 @@ class TestCopyRowButtonAvailableToReadonlyUser(unittest.TestCase):
     def test_memory_table_ships_copy_helpers(self):
         resp = self.pw.get(f"/{SERVER}/{DATABASE}/mysql_servers/")
         self.assertEqual(resp.status_code, 200)
-        self.assertRegex(resp.text, r"function\s+buildRowSql\s*\(")
-        self.assertIn("copyRowSql(this)", resp.text)
+        self.assertRegex(self.page_source(resp), r"function\s+buildRowSql\s*\(")
+        self.assertIn("copyRowSql(this)", self.page_source(resp))
 
     def test_runtime_table_accessible_and_ships_copy_helpers(self):
         resp = self.pw.get(f"/{SERVER}/{DATABASE}/runtime_mysql_servers/")
         self.assertEqual(resp.status_code, 200)
-        self.assertRegex(resp.text, r"function\s+buildRowSql\s*\(")
-        self.assertIn("copyRowSql(this)", resp.text)
+        self.assertRegex(self.page_source(resp), r"function\s+buildRowSql\s*\(")
+        self.assertIn("copyRowSql(this)", self.page_source(resp))
 
     def test_global_variables_ships_copy_helpers(self):
         resp = self.pw.get(f"/{SERVER}/{DATABASE}/global_variables/")
         self.assertEqual(resp.status_code, 200)
-        self.assertRegex(resp.text, r"function\s+buildRowSql\s*\(")
-        self.assertIn("copyRowSql(this)", resp.text)
+        self.assertRegex(self.page_source(resp), r"function\s+buildRowSql\s*\(")
+        self.assertIn("copyRowSql(this)", self.page_source(resp))
 
 
 class TestCopySqlScopedToConfigDatabases(unittest.TestCase):
@@ -247,6 +255,10 @@ class TestCopySqlScopedToConfigDatabases(unittest.TestCase):
         ("monitor", "mysql_server_connect_log"),
     ]
 
+    def page_source(self, resp):
+        self.assertIn('src="/static/js/table.js"', resp.text)
+        return resp.text + self.pw.get('/static/js/table.js').text
+
     def setUp(self):
         self.pw = ProxyWebSession()
         self.pw.login(USERNAME, PASSWORD)
@@ -269,7 +281,7 @@ class TestCopySqlScopedToConfigDatabases(unittest.TestCase):
             with self.subTest(database=database, table=table):
                 resp = self.pw.get(f"/{SERVER}/{database}/{table}/")
                 self.assertEqual(resp.status_code, 200)
-                rendered = self._gate_database(resp.text, f"{database}/{table}")
+                rendered = self._gate_database(self.page_source(resp), f"{database}/{table}")
                 self.assertEqual(rendered, database)
                 self.assertIn(rendered, ("main", "disk"))
 
@@ -279,7 +291,7 @@ class TestCopySqlScopedToConfigDatabases(unittest.TestCase):
             with self.subTest(database=database, table=table):
                 resp = self.pw.get(f"/{SERVER}/{database}/{table}/")
                 self.assertEqual(resp.status_code, 200)
-                rendered = self._gate_database(resp.text, f"{database}/{table}")
+                rendered = self._gate_database(self.page_source(resp), f"{database}/{table}")
                 self.assertEqual(rendered, database)
                 self.assertNotIn(rendered, ("main", "disk"))
 

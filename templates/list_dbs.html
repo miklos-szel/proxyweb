@@ -42,7 +42,7 @@
 
 {# Navbar metadata comes from the per-request context processor (inject_nav_context),
    keeping bulky table lists out of the 4 KB Flask session cookie. #}
-<nav class="navbar navbar-expand-lg navbar-light fixed-top{% if prod_warning_enabled and 'prod' in (session.get('server') or '')|lower %} prod-warning{% endif %}">
+<nav class="navbar navbar-expand-xl fixed-top{% if prod_warning_enabled and environment == 'production' %} prod-warning{% endif %}">
     <div class="container-fluid">
         <a class="navbar-brand d-flex align-items-center" href="/">
             <img src="/static/images/app_icon.png" alt="App Icon" class="app-icon me-2">
@@ -215,8 +215,10 @@
                                 <i class="fas fa-history me-2"></i>Full Query History
                             </a>
                         </li>
-                        {% if session.get('role') != 'readonly' %}
+                        {% if session.get('role') == 'admin' %}
                         <li><hr class="dropdown-divider"></li>
+                        {# LOAD/SAVE is rejected on a read-only server, so don't offer it. #}
+                        {% if not session.get('read_only') %}
                         {% for cmd in admin_misc_commands() %}
                         <li>
                             <button type="button" class="dropdown-item" onclick='executeProxySQLCommand({{ cmd["title"]|tojson }}, {{ cmd["sql"]|tojson }});'>
@@ -225,6 +227,7 @@
                         </li>
                         {% endfor %}
                         <li><hr class="dropdown-divider"></li>
+                        {% endif %}
                         <li>
                             <a class="dropdown-item" href="/{{ session.get('server', '') }}/dump/">
                                 <i class="fas fa-file-download me-2"></i>Dump Database
@@ -292,18 +295,23 @@
                 {% endif %}
 
                 <li class="nav-item">
-                    <a class="nav-link" href="/logout" title="Logout ({{ current_user_label }})" aria-label="Logout">
-                        <i class="fas fa-sign-out-alt"></i>
+                    <form action="/logout" method="post">
+                    <input type="hidden" name="_csrf_token" value="{{ session.get('csrf_token', '') }}">
+                    <button class="nav-link" type="submit" title="Logout ({{ current_user_label }})">
+                        <i class="fas fa-sign-out-alt" aria-hidden="true"></i><span class="visually-hidden">Logout</span>
                         {% if current_user_label %}
-                        <span class="d-none d-xl-inline ms-1 small text-muted">{{ current_user_label }}</span>
+                        <span class="nav-user-label d-none d-xl-inline ms-1 small text-muted">{{ current_user_label }}</span>
                         {% endif %}
-                    </a>
+                    </button></form>
                 </li>
 
-                {% if session.get('database') and session.get('table') %}
+                {# Only on table views: elsewhere the session still holds the last
+                   table visited, possibly on another server. #}
+                {% if request.endpoint in ('render_show_table_content', 'render_change')
+                      and session.get('database') and session.get('table') %}
                 <li class="nav-item ms-3">
                     <nav aria-label="breadcrumb">
-                        <span class="current-location">
+                        <span class="current-location" title="{{ session.get('database', '') }} / {{ session.get('table', '') }}">
                             <i class="fas fa-map-marker-alt me-1"></i>
                             {{ session.get('database', '') }} / {{ session.get('table', '') }}
                         </span>

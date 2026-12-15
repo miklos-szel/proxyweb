@@ -112,8 +112,8 @@ services:
       timeout: 5s
       retries: 15
     ports:
-      - "6032:6032"   # admin interface
-      - "6033:6033"   # mysql frontend
+      - "127.0.0.1:6032:6032"   # admin interface
+      - "127.0.0.1:6033:6033"   # mysql frontend
     networks:
       - proxyweb-test
 
@@ -147,8 +147,8 @@ services:
       timeout: 5s
       retries: 15
     ports:
-      - "6034:6032"   # admin interface for proxysql3
-      - "6090:6090"   # postgres frontend
+      - "127.0.0.1:6034:6032"   # admin interface for proxysql3
+      - "127.0.0.1:6090:6090"   # postgres frontend
     networks:
       - proxyweb-test
 
@@ -189,6 +189,7 @@ services:
     # EXDEV/EBUSY on bind-mounts, so opt in to the non-atomic fallback so
     # the settings save roundtrip keeps working inside the test stack.
     environment:
+      PROXYWEB_LOGIN_ATTEMPTS: "1000"
       PROXYWEB_ALLOW_NONATOMIC_WRITE: "1"
       # The hermetic mock IdP is served over plain http on the compose network;
       # opt into non-TLS OIDC endpoints. Never set this in production.
@@ -207,7 +208,7 @@ services:
       timeout: 5s
       retries: 12
     ports:
-      - "5000:5000"
+      - "127.0.0.1:5000:5000"
     networks:
       - proxyweb-test
 
@@ -222,6 +223,7 @@ services:
       context: ..
       dockerfile: test/Dockerfile
     environment:
+      PROXYWEB_LOGIN_ATTEMPTS: "1000"
       PROXYWEB_ALLOW_NONATOMIC_WRITE: "1"
       PROXYWEB_SERVERS: "envserver, bad/name"
       PROXYWEB_SERVER_ENVSERVER_HOST: proxysql2
@@ -240,7 +242,7 @@ services:
       retries: 12
     # Host-run tests reach this instance at testlib's default ENV_BASE_URL.
     ports:
-      - "5001:5000"
+      - "127.0.0.1:5001:5000"
     networks:
       - proxyweb-test
 

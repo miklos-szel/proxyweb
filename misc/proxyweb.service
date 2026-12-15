@@ -10,10 +10,19 @@ WorkingDirectory=/usr/local/proxyweb
 Environment=WEBSERVER_PORT=5000
 Environment=WEBSERVER_WORKERS=2
 Environment=WEBSERVER_THREADS=2
+Environment=WEBSERVER_TIMEOUT=90
 EnvironmentFile=-/usr/local/proxyweb/.env
-ExecStart=/usr/local/proxyweb/bin/gunicorn -b 0.0.0.0:${WEBSERVER_PORT} -w ${WEBSERVER_WORKERS} --threads ${WEBSERVER_THREADS} wsgi:app
+ExecStart=/usr/local/proxyweb/bin/gunicorn --no-control-socket -b 0.0.0.0:${WEBSERVER_PORT} -w ${WEBSERVER_WORKERS} --threads ${WEBSERVER_THREADS} --timeout ${WEBSERVER_TIMEOUT} --graceful-timeout 30 wsgi:app
 Restart=on-failure
 RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+# The service may only write config/ and data/. If PROXYWEB_STATE_DIR points
+# elsewhere, allow that directory in a drop-in (see README, "Systemd service").
+ReadWritePaths=/usr/local/proxyweb/config /usr/local/proxyweb/data
 
 [Install]
 WantedBy=multi-user.target

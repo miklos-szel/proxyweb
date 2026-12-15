@@ -5,7 +5,7 @@ import json
 import os
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import oidc
 
@@ -64,3 +64,40 @@ class TestOidcValidation(unittest.TestCase):
                 bad = {**base, field: bad_val}
                 with self.assertRaises(oidc.OidcError):
                     oidc.validate_claims(bad, "https://org.okta.com", "cid", "n1")
+
+
+class TestBackchannelRefusesRedirects(unittest.TestCase):
+    """Discovery, token and userinfo requests must not follow redirects: a 3xx
+    could lead to plain http (bypassing require_https) or an internal address,
+    and this client relies on TLS instead of verifying the ID token signature."""
+
+    META = {'issuer': 'https://idp.example.com', 'token_endpoint': 'https://idp.example.com/token',
+            'userinfo_endpoint': 'https://idp.example.com/userinfo',
+            'authorization_endpoint': 'https://idp.example.com/authorize'}
+
+    def _redirect(self, status=302):
+        resp = MagicMock()
+        resp.status_code = status
+        resp.headers = {'Location': 'http://169.254.169.254/'}
+        resp.json.return_value = {}
+        return resp
+
+    def test_discovery(self):
+        oidc._metadata_cache.clear()
+        with patch.object(oidc.requests, 'get', return_value=self._redirect()) as get:
+            with self.assertRaises(oidc.OidcError):
+                oidc.get_provider_metadata('https://idp.example.com')
+        self.assertIs(get.call_args.kwargs['allow_redirects'], False)
+
+    def test_token_exchange(self):
+        with patch.object(oidc.requests, 'post', return_value=self._redirect(307)) as post:
+            with self.assertRaises(oidc.OidcError):
+                oidc.exchange_code(self.META, 'client', 'secret', 'code', 'https://app/cb')
+        self.assertIs(post.call_args.kwargs['allow_redirects'], False)
+
+    def test_userinfo(self):
+        with patch.object(oidc.requests, 'get', return_value=self._redirect(301)) as get:
+            with self.assertRaises(oidc.OidcError):
+                oidc.fetch_userinfo(self.META, 'token', 'sub-1')
+        self.assertIs(get.call_args.kwargs['allow_redirects'], False)
+

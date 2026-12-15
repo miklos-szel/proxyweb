@@ -15,8 +15,9 @@ pip3 install -r requirements.txt
 # Run with Flask dev server
 python3 app.py
 
-# Run with gunicorn (production-like)
-gunicorn --chdir . wsgi:app -w 2 --threads 2 -b 0.0.0.0:5000
+# Run with gunicorn (production-like). It refuses the placeholder
+# flask.SECRET_KEY (12345678901234567890): set a random PROXYWEB_SECRET_KEY.
+PROXYWEB_SECRET_KEY=$(openssl rand -hex 32) gunicorn --chdir . wsgi:app -w 2 --threads 2 -b 0.0.0.0:5000
 ```
 
 Integration tests live under `test/` — see `test/README.md` for details. The suite runs inside a `test-runner` container on the Compose network, so Docker is the only host prerequisite.
@@ -59,6 +60,9 @@ sudo make uninstall
 ### Core Files
 
 - **`app.py`** — Flask application. All routes live here. A per-request `db` dict (on `flask.g.db`) acts as an in-memory connection/cache store passed into `mdb` functions; it's initialised in a `@before_request` hook and its cursors/connections are closed in a `@teardown_request` hook so gunicorn thread workers don't share handles.
+- **`security.py`** — session policy (`sign_in`, `session_valid`: idle/absolute expiry, sign-out when `auth` changes), the per-IP login limiter (`login_allowed` is a read-only check that aborts 429; `login_failed` records a rejected password — successes are never counted; one flock-guarded JSON file in `PROXYWEB_STATE_DIR`), `can_write(server)`, `signing_key`, and the response headers + audit log line (`headers_and_audit`).
+- **`config_store.py`** — `save()` (validate, lock, revision check → `Conflict`/409, dated snapshot in `config/backups/` + `config.yml.bak`, atomic write, cache drop), `snapshots()`, and secret masking for the structured editor (`masked`, `preserve_secrets`).
+- **`query_history.py`** — per-server query history files under `<PROXYWEB_STATE_DIR>/history/` (default `data/history/`, created 0700; locked append, bounded to 1000 entries).
 - **`mdb.py`** — All database logic. Connects to ProxySQL via `mysql.connector`, executes queries, parses results, and handles config YAML manipulation.
 - **`oidc.py`** — Minimal OIDC Authorization Code client for Okta SSO (`requests` only, no Authlib). Stateless functions taking current config values, so runtime config edits need no client re-registration.
 - **`config/config.yml`** — Single config file for everything: ProxySQL server DSNs, auth credentials, Flask settings, hidden tables, adhoc report definitions, and SQL shortcut menus.
@@ -70,11 +74,13 @@ sudo make uninstall
 global:
   default_server: <name>
   read_only: false
-  prod_warning: false
+  prod_warning: true
+  prod_confirm_load_save: true   # typed server name before LOAD/SAVE on production servers
   hide_tables: [regex list]
   config_diff_skip_variable: [list]
 servers:
   <server_name>:
+    environment: production  # optional; production|staging|test|development, else a name containing "prod" is production
     dsn:
       - host: ...
         user: ...
@@ -122,7 +128,7 @@ Optional SSO via the OIDC Authorization Code flow, configured under `auth.okta` 
 - Role mapping in `okta_callback` (`app.py`): any `admin_groups` match → `admin`; else any `readonly_groups` match → `readonly`; else denied. Groups come from the ID token's `groups` claim, falling back to the userinfo endpoint (whose `sub` must match the ID token `sub`, per OIDC Core 5.3.2).
 - `oidc.py` skips ID-token signature verification (permitted for a confidential client receiving the token straight from the token endpoint, OIDC Core 3.1.3.7) but validates `iss`/`aud`/`exp`/`nonce`, requires the discovery document's `issuer` to match the configured one, and rejects non-HTTPS issuer/endpoints unless `PROXYWEB_OKTA_ALLOW_HTTP=1` (test/dev only; the test compose sets it for the http-only `mock-okta` service). The same rule applies to the redirect_uri (`_okta_redirect_uri` in `app.py`); behind a TLS-terminating proxy set `PROXYWEB_TRUST_PROXY=1` (enables Werkzeug `ProxyFix`, one hop) so it is built as https.
 - `state` and `nonce` live in the signed session cookie (safe across gunicorn workers); the callback pops them single-use and redirects to `/login?sso_error=<code>` on any failure — only fixed codes from `SSO_ERROR_MESSAGES` ever render, details go to server logs (never log tokens or the raw subject).
-- The Okta `client_secret` is never sent to the browser: `settings_load_ui` blanks it, and `settings_ui_save` preserves the stored secret when the form field comes back empty. The structured-editor save path (`mdb.form_data_to_yaml` → `_form_okta_section`) must keep reconstructing the nested `auth.okta` block with real booleans, or UI saves silently drop it — `TestOktaSettingsPersistence` guards this.
+- The Okta `client_secret` is never sent to the structured editor: `settings_load_ui` blanks it (with every other stored secret, via `config_store.masked`), and `settings_ui_save` preserves the stored secret when the form field comes back empty. The raw YAML editor and Export show the file as written. The structured-editor save path (`mdb.form_data_to_yaml` → `_form_okta_section`) must keep reconstructing the nested `auth.okta` block with real booleans, or UI saves silently drop it — `TestOktaSettingsPersistence` guards this.
 
 ### Config File Writes
 
@@ -130,7 +136,7 @@ All writes to `config/config.yml` must go through `mdb.atomic_write(path, conten
 
 On Docker single-file bind-mounts `os.replace()` raises EXDEV/EBUSY; set `PROXYWEB_ALLOW_NONATOMIC_WRITE=1` (as the test compose file does) to opt into a non-atomic fallback that truncates and writes in place. The fallback is off by default to keep atomicity guarantees in production deployments.
 
-Every config write goes through `_backup_and_write_config()`, which validates YAML syntax and shape (`mdb.validate_config`, raising `mdb.ConfigValidationError` — the one ValueError subclass whose message is safe to show users), backs the current file up to `config.yml.bak`, writes, and then drops the config cache. Handlers must not re-validate beforehand — that just parses the file twice.
+Server names are checked by `mdb.check_server_name` inside `validate_config_shape` (≤64 of `A-Za-z0-9_.-`, not leading `.`/`-`, no `..`, not a ProxyWeb URL such as `settings`/`login`/`api`/`static`); `format_yaml_value`/`_yaml_key` quote any string YAML would not read back as text (numeric passwords, a server named `123`). Every config write goes through `_backup_and_write_config()` → `config_store.save()`, which validates YAML syntax and shape (`mdb.validate_config`, raising `mdb.ConfigValidationError` — the one ValueError subclass whose message is safe to show users), takes a lock, compares the caller's revision (`If-Match` header or `revision` form field; omitted = no check) and raises `config_store.Conflict` (HTTP 409) when the file changed since it was loaded, keeps a dated snapshot in `config/backups/` (last ten) plus `config.yml.bak`, writes, and then drops the config cache. Handlers must not re-validate beforehand — that just parses the file twice.
 
 Env overrides (`mdb._apply_env_overrides`, including servers defined only by `PROXYWEB_SERVERS`) are applied to each caller's copy, not cached. Anything shown in the settings editor, exported, or written back to disk must use `mdb.get_config(config, apply_env=False)` so env servers and secrets never land in the file (`TestEnvServerNotPersisted`).
 
@@ -142,7 +148,7 @@ Env overrides (`mdb._apply_env_overrides`, including servers defined only by `PR
 
 ### CSRF Protection
 
-All POST endpoints (except `/login`) are protected by a per-session CSRF token enforced via two `@app.before_request` handlers in `app.py`:
+All POST endpoints, including `/login` and `/logout` (POST-only), are protected by a per-session CSRF token enforced via two `@app.before_request` handlers in `app.py`:
 - `ensure_csrf_token` — generates `session['csrf_token']` on first request
 - `csrf_protect` — validates the token on every POST; accepts it from the `_csrf_token` form field or the `X-CSRF-Token` request header; aborts 403 on mismatch
 
@@ -162,12 +168,16 @@ The Flask dev server (`python3 app.py`) only enables the Werkzeug debugger when 
 ### Templates
 
 All templates extend `base.html`. Key templates:
-- `list_dbs.html` — sidebar navigation with DB/table tree
+- `list_dbs.html` — navbar (DB/table menus, Misc, servers, logout, db/table breadcrumb)
 - `show_table_info.html` — main table view with inline editing, SQL form, history dropdown
 - `show_adhoc_report.html` — results from SELECT queries and predefined adhoc reports
 - `settings.html` — raw YAML editor and structured UI editor for `config.yml`
 - `config_diff.html` — shows differences between ProxySQL Disk/Memory/Runtime configs
 - `query_history.html` — full query history page per server with DataTables, copy, and clear
+
+Browser code lives in `static/js/`: `table.js` (inline editing, row APIs, `executeProxySQLCommand`), `confirm.js` (`bindModalConfirm`/`confirmAction`, the SQL review dialog; the typed server name is required only for LOAD/SAVE when `PROD_CONFIRM` is set), `editor.js` (CodeMirror + Format SQL), `columns.js` (Columns menu / Reset columns), `workspace.js` (theme), `settings.js`. Third-party assets are vendored in `static/vendor/` by `npm run vendor` (`misc/vendor.mjs`); never link a CDN.
+
+Browser acceptance checks (Playwright + axe) are in `test/browser.py`; see `test/README.md`.
 
 ### Integration Test Stack (`test/`)
 
@@ -202,6 +212,9 @@ The container entrypoint (`misc/entry.sh`) respects:
 - `WEBSERVER_PORT` (default: 5000)
 - `WEBSERVER_WORKERS` (default: 2)
 - `WEBSERVER_THREADS` (default: 2)
+- `WEBSERVER_TIMEOUT` (default: 90) — gunicorn worker timeout; must stay above `PROXYWEB_QUERY_SECONDS` and the 60 s dump timeout
+
+The entrypoint also records the bound port in `<PROXYWEB_STATE_DIR or /app/data>/proxyweb.port` (and `/app/data`) for the image `HEALTHCHECK`; never write it under `/tmp`.
 
 ## Regression Tests
 
@@ -269,3 +282,20 @@ Rules:
 | row APIs passed an unknown server to `get_read_only()` → opaque "Internal error" instead of 400 | `TestRowApiUnknownServer` |
 | loading a multi-statement quick query did `sql.replace(/;/g, ';\n')` → leading space on every line after the first; per-module LOAD/SAVE menus: a MySQL-only server (rows only in `mysql_servers`) gets no PgSQL menus and vice versa | `TestQuickQueryLoadSaveMenus` |
 | CSRF check `hmac.compare_digest(str, str)` raises TypeError on non-ASCII → a token like `tokén` gave 500 instead of 403; now compares bytes | `TestCsrfProtection.test_non_ascii_token_is_403_not_500` |
+| SQL changes piped to the mysql CLI ran client commands: `\! <cmd>` executed a shell command on the ProxyWeb host and reported success; now `--binary-mode` | `TestMysqlClientCommandsDisabled` |
+| two workers kept separate login-attempt counters / a damaged state file must not block login; limiter now uses one flock-guarded JSON file | `TestFlaskRouteGuards.test_login_limiter_is_shared_and_prunes_expired_entries`, `test_corrupt_login_attempt_file_does_not_block_login` (unit) |
+| YAML parses the shipped all-digit `SECRET_KEY` placeholder as int, which Flask rejects | `TestFlaskRouteGuards.test_signing_key_is_str_and_never_empty` (unit) |
+| raw YAML save wrote the browser's CRLF line endings into `config.yml` (textarea submissions are always CRLF) | `TestFlaskRouteGuards.test_raw_save_writes_lf_line_endings` (unit, checks the file bytes) |
+| `-vvv` echoes the statement before its status, so a value containing "Query OK, 0 rows affected" turned a successful row write into a 409 | `TestExecuteChangeCliOptions.test_stale_row_ignores_status_text_echoed_from_the_sql` (unit) |
+| the `INTO OUTFILE/DUMPFILE` read-only check matched inside literals and comments (`SELECT 'into outfile'` refused) | `TestFlaskRouteGuards.test_select_into_outfile_is_not_read_only` (unit) |
+| numeric-looking strings (`0123`, `2024-01-05`) were written unquoted, so a password silently changed on the next Settings save; `format_yaml_value` now quotes anything YAML would not read back as the same text (also keys) | `TestFormatYamlValue.test_numeric_and_date_looking_strings_stay_strings` (unit), `TestNumericPasswordSavedAsText` |
+| an empty `servers:`/server/`dsn:` block (None) crashed `config_store.masked`/`preserve_secrets` and Test Connection | `TestFlaskRouteGuards.test_empty_servers_block_does_not_crash_the_settings_editor` (unit) |
+| config diff never listed `proxysql_servers` (`_list_config_tables` lacked the `proxysql_` prefix) | `TestConfigDiffProxysqlServers`, `TestConfigDiffHelpers.test_proxysql_cluster_nodes_table_is_diffed` (unit) |
+| every POST /login counted toward the limit (successes, blocked requests rewrote the file, disabled local login); now only rejected passwords count and a blocked request writes nothing | `TestFlaskRouteGuards.test_blocked_login_attempts_cost_no_disk_write`, `test_successful_logins_do_not_use_up_the_limit`, `test_posts_with_local_login_disabled_are_not_counted` (unit) |
+| server names were unvalidated (`settings` shadowed a route; quotes/line breaks reached headers, history file names, YAML) | `TestServerNameValidation` (integration + unit) |
+| gunicorn's default 30 s timeout equalled the query timeout and was below the 60 s dump | `TestEntrypoint.test_gunicorn_timeout_exceeds_the_longest_request` (unit) |
+| `showNotification(..., 'warning')` rendered as a red error | `test/browser.py` (warning toast colour + axe, both themes) |
+| import / skip-variables sent the text `null`/`undefined` as the config revision → false 409 | `test/browser.py` (request headers/body) |
+| query history ignored `PROXYWEB_STATE_DIR` and was created with default permissions | `TestHistoryFollowsStateDir` (unit) |
+| the healthcheck port lived in a fixed `/tmp` file (symlink follow; an empty file broke the probe) | `TestEntrypoint.test_port_file_never_follows_a_planted_symlink`, `test_healthcheck_reads_the_recorded_port_and_survives_an_empty_file` (unit) |
+| layout/contrast problems only a person would notice (navbar overflow at laptop widths, unreadable dark headers, stale breadcrumb, off-centre login, floating version label) | `test/browser.py` page tour |

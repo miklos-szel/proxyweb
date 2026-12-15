@@ -1103,7 +1103,7 @@
           </span>
           <span class="nav-logo">Proxy<span>Web</span></span>
         </a>
-        <a href="https://github.com/miklos-szel/proxyweb/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer" class="nav-version">v2.6.0</a>
+        <a href="https://github.com/miklos-szel/proxyweb/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer" class="nav-version">v2.7.0</a>
       </div>
       <div class="nav-links">
         <a href="#features">Features</a>
@@ -1123,7 +1123,7 @@
   <!-- HERO -->
   <div class="hero-wrap">
     <section class="hero">
-      <div class="hero-badge"><span class="hero-badge-dot" aria-hidden="true"></span>v2.6.0 &middot; Schema-Aware Editing, Per-Module Quick Queries &amp; Performance &middot; MySQL &amp; PostgreSQL</div>
+      <div class="hero-badge"><span class="hero-badge-dot" aria-hidden="true"></span>v2.7.0 &middot; Security Hardening, Safer Production Changes &amp; SQL Highlighting &middot; MySQL &amp; PostgreSQL</div>
       <h1>A modern web interface for<br><span class="gradient-text">ProxySQL management</span></h1>
       <p class="hero-lead">
         Manage ProxySQL for <strong>MySQL and PostgreSQL</strong> backends from one lightweight UI. Browse tables, edit rows inline with schema-aware inputs, run SQL queries, diff Disk/Memory/Runtime layers, and control multiple instances safely.
@@ -1170,6 +1170,10 @@
         <span class="trust-item">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"/></svg>
           Open Source (GPLv3)
+        </span>
+        <span class="trust-item">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"/></svg>
+          In Active Development Since 2021
         </span>
       </div>
 
@@ -1244,7 +1248,7 @@
           <span class="feature-label">Core</span>
         </div>
         <h3>SQL editor &amp; Quick Queries</h3>
-        <p>Execute ad-hoc SQL with <code>Ctrl+Enter</code> and protocol-aware per-module LOAD/SAVE Quick Queries covering every ProxySQL admin module.</p>
+        <p>Syntax highlighting, one-click formatting and <code>Ctrl+Enter</code> execution; changes open in a formatted review dialog first. Protocol-aware per-module LOAD/SAVE Quick Queries cover every ProxySQL admin module.</p>
       </div>
 
       <div class="feature-card fade-up">
@@ -1342,8 +1346,8 @@
           </span>
           <span class="feature-label sec">Security</span>
         </div>
-        <h3>Hardened read-only mode</h3>
-        <p>The read-only SQL gate parses statement boundaries tracking string literals and comments, rejects CTE-fronted mutations, and enforces per-server read-only locks.</p>
+        <h3>Hardened by default</h3>
+        <p>CSRF-protected login, per-IP rate limiting, session expiry, security headers and audit logging. A read-only SQL gate that sees through comment and CTE tricks, and stale edits are rejected instead of overwriting a colleague&rsquo;s change.</p>
       </div>
 
       <div class="feature-card fade-up">
@@ -1353,9 +1357,10 @@
           </span>
           <span class="feature-label safe">Safety</span>
         </div>
-        <h3>Prod-server highlight</h3>
-        <p>Optional red header border whenever the active server name contains &ldquo;prod&rdquo; &mdash; an unmistakable visual guard against applying changes to production by mistake.</p>
+        <h3>Production safeguards</h3>
+        <p>Mark servers as production (or let a name containing &ldquo;prod&rdquo; decide): a red header border, and LOAD/SAVE runs only after you type the server name &mdash; an unmistakable guard against changing production by mistake.</p>
       </div>
+
     </div>
   </section>
 
@@ -1562,7 +1567,7 @@
     </div>
   </div>
 
-  <a class="version-tag" id="version-tag" href="https://github.com/miklos-szel/proxyweb/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">v2.6.0</a>
+  <a class="version-tag" id="version-tag" href="https://github.com/miklos-szel/proxyweb/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">v2.7.0</a>
 
   <script>
     function writeClipboard(text) {

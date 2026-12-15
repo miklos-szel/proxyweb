@@ -298,6 +298,26 @@ class TestSelectSyntaxErrorShownInline(unittest.TestCase):
         self.assertNotIn("see server logs", resp.text)
 
 
+class TestMysqlClientCommandsDisabled(unittest.TestCase):
+    """SQL changes run through the mysql CLI, which interprets client commands
+    such as ``\\! <shell command>`` (system) in its input.
+
+    Bug guarded: without ``--binary-mode`` a statement like ``\\! echo x`` ran
+    a shell command on the ProxyWeb host and was reported as a successful
+    change. With it, the text goes to ProxySQL as SQL and fails there.
+    """
+
+    def test_shell_escape_is_not_executed(self):
+        s = ProxyWebSession()
+        s.login()
+        s.get(f"/{SERVER}/{DATABASE}/global_variables/")
+        resp = s.post_form(f"/{SERVER}/{DATABASE}/global_variables/sql/",
+                           {"sql": "\\! echo proxyweb-binary-mode-probe"})
+        self.assertIn("Query Error", resp.text,
+                      "a mysql client shell escape must fail, not run on the host")
+        self.assertNotIn('role="status" class="alert-custom alert-success', resp.text)
+
+
 class TestRowApiUnknownServer(unittest.TestCase):
     """Row APIs must reject an unknown server with a clear 400.
 
@@ -586,6 +606,38 @@ class TestConfigDiffInactiveRows(ConfigDiffTestBase):
             f"active rule {self.ACTIVE_RULE_ID} not loaded to runtime should be "
             f"reported as a difference; only_in_memory={only_in_memory}",
         )
+
+
+class TestConfigDiffProxysqlServers(ConfigDiffTestBase):
+    """ProxySQL Cluster nodes (proxysql_servers) are part of the config diff.
+
+    Bug guarded: ``_list_config_tables`` only matched mysql_/pgsql_/admin_/
+    global_/scheduler/restapi, so the proxysql_servers table was silently
+    never compared even though the diff has identity columns for it.
+    """
+
+    TABLE = "proxysql_servers"
+    NODE = "proxyweb-difftest-node"
+
+    def setUp(self):
+        self._login("mysql_servers")
+
+    def tearDown(self):
+        try:
+            self._run_sql(self.TABLE, f"DELETE FROM proxysql_servers WHERE hostname = '{self.NODE}'")
+        except Exception:
+            pass
+
+    def test_cluster_nodes_table_is_listed(self):
+        self._table_diff(self.TABLE)  # fails when the table is missing from the diff
+
+    def test_memory_only_cluster_node_is_reported(self):
+        """A node inserted in memory (never loaded to runtime) is real drift."""
+        self._run_sql(self.TABLE, f"INSERT INTO proxysql_servers (hostname, port, weight, comment) "
+                                  f"VALUES ('{self.NODE}', 6032, 0, 'proxyweb test')")
+        entry = self._table_diff(self.TABLE)
+        only_in_memory = [r.get("hostname") for r in self._memory_vs_runtime(entry, "only_in_memory")]
+        self.assertIn(self.NODE, only_in_memory)
 
 
 class TestConfigDiffNullDefaultSchema(ConfigDiffTestBase):

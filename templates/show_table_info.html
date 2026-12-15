@@ -1,5 +1,16 @@
 {% extends 'list_dbs.html' %}
 
+{% block head %}
+<link rel="stylesheet" href="/static/vendor/codemirror/lib/codemirror.css">
+<link rel="stylesheet" href="/static/vendor/codemirror/theme/material-darker.css">
+{# Deferred (in order, before editor.js) so ~780 KB of editor code does not block the first paint. #}
+<script defer src="/static/vendor/codemirror/lib/codemirror.js"></script>
+<script defer src="/static/vendor/codemirror/mode/sql/sql.js"></script>
+<script defer src="/static/vendor/sql-formatter/dist/sql-formatter.min.js"></script>
+<script defer src="/static/js/editor.js"></script>
+<script defer src="/static/js/columns.js"></script>
+{% endblock %}
+
 {% block show_table_info %}
 <style>
 
@@ -267,6 +278,11 @@
         box-shadow: var(--box-shadow);
     }
 
+    .alert-custom.alert-compact {
+        padding: 0.75rem 1.25rem;
+        margin-bottom: 0;
+    }
+
     .alert-custom pre {
         background: #1e293b;
         color: #e2e8f0;
@@ -353,7 +369,7 @@
                                         <ul class="submenu">
                                             {% for subitem in nav_misc[item] %}
                                                 <li>
-                                                    <button type="button" class="dropdown-item" onclick="loadQueryWithInfo('{{ item }}_item_{{ loop.index }}', '{{ item }}_info_{{ loop.index }}'); return false;">
+                                                    <button type="button" class="dropdown-item" onclick='loadQueryWithInfo({{ (item ~ "_item_" ~ loop.index)|tojson }}, {{ (item ~ "_info_" ~ loop.index)|tojson }}); return false;'>
                                                         <i class="fas fa-bolt me-2"></i>{{ subitem['title'] }}
                                                     </button>
                                                 </li>
@@ -408,13 +424,14 @@
                 <form id="sqlEditorForm" action="/{{ session.get('server', '') }}/{{ session.get('database', '') }}/{{ session.get('table', '') }}/sql/" method="post">
                     <input type="hidden" name="_csrf_token" value="{{ session.get('csrf_token', '') }}">
                     <div class="mb-3">
-                        <textarea class="form-control font-monospace" name="sql" id="sql" rows="6" placeholder="Enter your SQL query here... (Ctrl+Enter to execute)">{{ submitted_sql or '' }}</textarea>
+                        <textarea aria-label="SQL query" class="form-control font-monospace" name="sql" id="sql" rows="6" placeholder="Enter your SQL query here... (Ctrl+Enter to execute)">{{ submitted_sql or '' }}</textarea>
                     </div>
                     <div class="d-flex align-items-center gap-2 flex-wrap">
                         <button type="submit" class="btn btn-primary">
                             <i class="fas fa-play"></i> Execute Query
                         </button>
-                        <button type="button" class="btn btn-outline-secondary" onclick="document.getElementById('sql').value = ''; document.getElementById('sql').focus();">
+                        <button type="button" class="btn btn-outline-secondary" id="formatQuery">Format SQL</button>
+                        <button type="button" class="btn btn-outline-secondary" id="clearQuery">
                             <i class="fas fa-eraser"></i> Clear
                         </button>
                         <span class="text-muted small ms-2 d-none d-sm-inline">Tip: press <kbd>Ctrl</kbd>+<kbd>Enter</kbd> to run</span>
@@ -422,7 +439,7 @@
                 </form>
 
                 {% if error %}
-                    <div class="alert-custom alert-danger mt-3">
+                    <div role="alert" class="alert-custom alert-danger mt-3">
                         <i class="fas fa-exclamation-triangle me-2"></i>
                         <strong>Query Error</strong>
                         <pre>{{ submitted_sql or '' }}</pre>
@@ -431,11 +448,11 @@
                 {% endif %}
 
                 {% if message %}
-                    <div class="alert-custom alert-success mt-3">
+                    {# The query is in the editor above; repeating it here pushed
+                       the result rows below the fold. #}
+                    <div role="status" class="alert-custom alert-success alert-compact mt-3">
                         <i class="fas fa-check-circle me-2"></i>
-                        <strong>Success</strong>
-                        <pre>{{ submitted_sql or '' }}</pre>
-                        <strong>{{ message }}</strong>
+                        <strong>Success</strong> <span class="ms-1">· {{ message }}</span>
                     </div>
                 {% endif %}
                 {% if history_warning %}
@@ -447,7 +464,7 @@
         </div>
     </div>
 
-<div class="table-container">
+<div class="table-container" id="tableCard">
     <div class="table-header">
         <div class="d-flex align-items-center justify-content-between flex-wrap gap-2">
             <h1 class="page-title">
@@ -461,9 +478,14 @@
                     {{ session.get('table', '') }} Table
                 {% endif %}
             </h1>
+            <div class="d-flex gap-2 flex-wrap">
+            <div class="dropdown">
+                <button class="btn btn-outline-secondary btn-sm dropdown-toggle" data-bs-toggle="dropdown" data-bs-auto-close="outside">Columns</button>
+                <div id="columnOptions" class="dropdown-menu p-3"></div>
+            </div>
             <button type="button" class="btn btn-outline-secondary btn-sm" onclick="exportTableToCsv()" title="Export visible rows as CSV">
                 <i class="fas fa-file-csv me-1"></i>Export CSV
-            </button>
+            </button></div>
         </div>
         <div class="table-stats">
             <div class="stat-item">
@@ -501,7 +523,7 @@
         var tableName = {{ session.get('table', '') | tojson }};
     </script>
 
-    <div class="table-scroll-wrapper">
+    <div class="table-scroll-wrapper" tabindex="0" role="region" aria-label="Table results">
         <table id="proxywebtable" class="table table-hover table-striped mb-0" aria-label="{{ session.get('table', '') }} table">
             <thead class="sticky-header">
                 <tr>
@@ -607,7 +629,10 @@ function closeAllSubmenus(exceptSubmenu, exceptTrigger) {
         if (s !== exceptSubmenu) s.classList.remove('show');
     });
     document.querySelectorAll('.has-submenu').forEach(t => {
-        if (t !== exceptTrigger) t.classList.remove('active');
+        if (t !== exceptTrigger) {
+            t.classList.remove('active');
+            t.setAttribute('aria-expanded', 'false');
+        }
     });
 }
 
@@ -665,7 +690,8 @@ function loadSqlIntoEditor(sql) {
     }
 
     textarea.value = formatSqlStatements(sql);
-    textarea.focus();
+    textarea.dispatchEvent(new Event('queryLoaded'));
+    if (!window.sqlEditor) textarea.focus();
 
     // Expand the SQL editor if collapsed
     const collapseElement = document.getElementById('sqlEditorCollapse');
@@ -706,8 +732,8 @@ function loadQueryWithInfo(sqlVarName, infoVarName) {
 // Define SQL query variables and info variables for quick access
 {% for item in nav_misc|sort if item != 'apply_config' %}
 {% for subitem in nav_misc[item] %}
-window['{{ item }}_item_{{ loop.index }}'] = {{ subitem.get('sql', '')|tojson }};
-window['{{ item }}_info_{{ loop.index }}'] = {{ subitem.get('info', '')|tojson }};
+window[{{ (item ~ '_item_' ~ loop.index)|tojson }}] = {{ subitem.get('sql', '')|tojson }};
+window[{{ (item ~ '_info_' ~ loop.index)|tojson }}] = {{ subitem.get('info', '')|tojson }};
 {% endfor %}
 {% endfor %}
 {% for menu in admin_quick_queries() %}
@@ -728,17 +754,19 @@ window['history_item_{{ loop.index }}'] = {{ item|tojson }};
 function exportTableToCsv() {
     const table = document.getElementById('proxywebtable');
     if (!table) return;
+    // A row being edited shows every column, including ones hidden in the
+    // Columns menu, so the export would not match the selection.
+    if (table.querySelector('tr.editing, tr[id^="new-row-"]')) {
+        return showNotification('Save or cancel the row being edited before exporting.', 'info');
+    }
     const headers = Array.from(table.querySelectorAll('thead th'))
-        .filter(th => !th.classList.contains('actions-header'))
+        .filter(th => !th.hidden && !th.classList.contains('actions-header'))
         .map(th => th.textContent.trim());
-    const csvEscape = (v) => {
-        const s = v === null || v === undefined ? '' : String(v);
-        return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
-    };
+    const csvEscape = csvEscapeCell;
     const lines = [headers.map(csvEscape).join(',')];
     table.querySelectorAll('tbody tr').forEach(tr => {
         if (!isValidDataRow(tr)) return;
-        const cells = Array.from(tr.querySelectorAll('td:not(.edit-controls)'));
+        const cells = Array.from(tr.querySelectorAll('td:not(.edit-controls)')).filter(td => !td.hidden);
         const rowVals = cells.map(td => {
             const fullDigest = td.querySelector('.digest-full');
             if (fullDigest) return fullDigest.textContent;
@@ -748,12 +776,25 @@ function exportTableToCsv() {
         lines.push(rowVals.map(csvEscape).join(','));
     });
     const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/csv;charset=utf-8;' });
+    if (blob.size > {{ export_limit }}) return showNotification('CSV exceeds export limit. Reduce the page size.', 'error');
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = `${tableServer || 'proxysql'}_${tableName || 'export'}.csv`;
     a.click();
     URL.revokeObjectURL(url);
+}
+
+// After a SELECT, bring the result rows into view: the editor above them can
+// leave only the table header on screen. Skipped when every row already shows.
+if ({{ (is_query_result | default(false)) | tojson }}) {
+    window.addEventListener('load', function() {
+        const rows = document.querySelector('#proxywebtable tbody');
+        const card = document.getElementById('tableCard');
+        if (!rows || !card || rows.getBoundingClientRect().bottom <= innerHeight) return;
+        const navbar = document.querySelector('.navbar.fixed-top');
+        window.scrollTo({top: card.getBoundingClientRect().top + scrollY - (navbar ? navbar.offsetHeight : 0) - 8});
+    });
 }
 
 document.addEventListener('DOMContentLoaded', function() {
@@ -815,7 +856,7 @@ document.addEventListener('DOMContentLoaded', function() {
             sqlTextarea.addEventListener('keydown', function(e) {
                 if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
                     e.preventDefault();
-                    sqlForm.submit();
+                    sqlForm.requestSubmit();
                 }
             });
         }
@@ -843,12 +884,20 @@ document.addEventListener('DOMContentLoaded', function() {
 
     // Quick Queries nested submenus. The submenu is moved to <body> and
     // fixed-positioned so it can escape the dropdown's overflow clipping.
-    function openSubmenu(trigger, submenu) {
+    function openSubmenu(trigger, submenu, focusFirst) {
         closeAllSubmenus(submenu, trigger);
 
-        if (submenu.parentElement !== document.body) {
+        // On phones the submenu stays inline (the mobile CSS lays it out);
+        // on desktop it floats from <body> so the dropdown cannot clip it.
+        const inline = window.matchMedia('(max-width: 991px)').matches;
+        const home = trigger.closest('.dropdown-submenu');
+        if (inline) {
+            if (submenu.parentElement !== home) home.appendChild(submenu);
+            submenu.style.left = submenu.style.top = '';
+        } else if (submenu.parentElement !== document.body) {
             document.body.appendChild(submenu);
         }
+        trigger.setAttribute('aria-expanded', 'true');
 
         // Position after the dropdown has rendered, clamped within viewport bounds
         requestAnimationFrame(() => {
@@ -857,6 +906,8 @@ document.addEventListener('DOMContentLoaded', function() {
 
             submenu.classList.add('show');
             trigger.classList.add('active');
+            if (focusFirst) submenu.querySelector('.dropdown-item')?.focus();
+            if (inline) return;
 
             const subRect = submenu.getBoundingClientRect();
             let left = dropdownRect.right + 5;
@@ -885,11 +936,36 @@ document.addEventListener('DOMContentLoaded', function() {
             openSubmenu(trigger, submenu);
         });
 
-        // Click on trigger - ensure submenu stays open
+        // Click on trigger - ensure submenu stays open. A keyboard
+        // activation (Enter/Space, detail 0) moves focus into the submenu.
         trigger.addEventListener('click', function(e) {
             e.preventDefault();
             e.stopPropagation(); // Prevent dropdown from closing
-            openSubmenu(trigger, submenu);
+            openSubmenu(trigger, submenu, e.detail === 0);
+        });
+        trigger.addEventListener('keydown', function(e) {
+            if (e.key === 'ArrowRight') {
+                e.preventDefault();
+                openSubmenu(trigger, submenu, true);
+            }
+        });
+
+        // Keyboard inside the submenu: arrows move, Escape/ArrowLeft go back.
+        submenu.addEventListener('keydown', function(e) {
+            const items = [...submenu.querySelectorAll('.dropdown-item')];
+            const at = items.indexOf(document.activeElement);
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                e.preventDefault();
+                const next = (at + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+                items[next]?.focus();
+            } else if (e.key === 'Escape' || e.key === 'ArrowLeft') {
+                e.preventDefault();
+                e.stopPropagation();
+                submenu.classList.remove('show');
+                trigger.classList.remove('active');
+                trigger.setAttribute('aria-expanded', 'false');
+                trigger.focus();
+            }
         });
 
         // Keep submenu open when hovering over it
@@ -902,9 +978,11 @@ document.addEventListener('DOMContentLoaded', function() {
         // trigger; the delay allows mouse travel across the gap between them
         submenu.addEventListener('mouseleave', function() {
             setTimeout(() => {
-                if (!submenuItem.matches(':hover') && !submenu.matches(':hover')) {
+                if (!submenuItem.matches(':hover') && !submenu.matches(':hover')
+                        && !submenu.contains(document.activeElement)) {
                     submenu.classList.remove('show');
                     trigger.classList.remove('active');
+                    trigger.setAttribute('aria-expanded', 'false');
                 }
             }, 300);
         });

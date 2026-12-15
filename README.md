@@ -16,13 +16,13 @@ ProxyWeb gives you full control over ProxySQL through a clean web interface — 
 - **Multi-server management** — switch between ProxySQL instances from the nav bar
 - **Table browser** — view, search, sort, and paginate any ProxySQL table with server-side pagination
 - **Inline editing** — insert, update, and delete rows directly in the browser
-- **SQL query editor** — run ad-hoc queries with quick-query shortcuts for common operations
+- **SQL query editor** — syntax highlighting, formatting and quick-query shortcuts; changes are shown for review before they run
 - **Query history** — persistent per-server history with dropdown recall and full history page
 - **Config diff** — compare Disk / Memory / Runtime layers side by side, spot drift instantly
 - **Role-based access** — admin and read-only users with separate credentials
 - **Okta SSO (OIDC)** — optional "Sign in with Okta" with group-based admin/read-only role mapping
 - **Environment variable overrides** — inject credentials and DSN settings without editing files
-- **Settings UI** — edit `config.yml` through a structured form or raw YAML editor
+- **Settings UI** — edit `config.yml` through a structured form or raw YAML editor, with dated backups you can preview and restore
 - **Hide tables** — filter out unused tables globally or per server
 - **Configurable reports** — define reusable SQL reports in config
 
@@ -66,6 +66,8 @@ After starting, visit `/settings/edit/` to configure your ProxySQL server connec
 > [!NOTE]
 > If ProxyWeb runs on the same host as ProxySQL you can use `--network="host"` instead of `-p 5000:5000`.
 
+To keep the configuration across container re-creation, mount a volume or directory at `/app/config` (and `/app/data` for query history). Mount the directory, not the single `config.yml` file, so saves can be written atomically. The container runs as UID 10001, which needs write access to both. On first start a random `SECRET_KEY` replaces the shipped placeholder; set `PROXYWEB_SECRET_KEY` to manage it yourself.
+
 ### Building from source
 
 ```bash
@@ -79,6 +81,8 @@ make proxyweb-build TAG=1.2.3              # custom tag
 | `PLATFORM` | `linux/amd64` | Target architecture passed to `docker build --platform`  |
 | `TAG`      | `latest`      | Docker image tag (`proxyweb/proxyweb:<TAG>`)             |
 
+Browser libraries and fonts are served from `static/vendor` (no CDN at runtime). To update them, change `package.json`, then run `npm install --ignore-scripts` and `npm run vendor` and commit the result. Node is not needed to run ProxyWeb.
+
 ### Systemd service (Ubuntu)
 
 ```bash
@@ -88,6 +92,16 @@ sudo make install
 ```
 
 Visit `http://<host>:5000/settings/edit/` to configure the server connection. Optional environment overrides (such as `WEBSERVER_PORT` or `PROXYWEB_*` variables) can be placed in `/usr/local/proxyweb/.env` and applied with `sudo systemctl restart proxyweb`. To remove the service and installation directory, run `sudo make uninstall`.
+
+The service runs with `ProtectSystem=strict` and may only write `/usr/local/proxyweb/config` and `/usr/local/proxyweb/data`. If you set `PROXYWEB_STATE_DIR` (login attempt counter and query history) to another directory, create it for the `proxyweb` user and allow it in a drop-in:
+
+```bash
+sudo install -d -o proxyweb -g proxyweb -m 0700 /var/lib/proxyweb
+sudo systemctl edit proxyweb      # add the two lines below, then save
+#   [Service]
+#   ReadWritePaths=/var/lib/proxyweb
+sudo systemctl restart proxyweb
+```
 
 ### Remote ProxySQL access
 
@@ -122,6 +136,7 @@ Override sensitive values from `config/config.yml` without editing the file.
 | `PROXYWEB_ADMIN_PASSWORD`    | `auth.admin_password`  |
 | `PROXYWEB_READONLY_USER`     | `auth.readonly_user`   |
 | `PROXYWEB_READONLY_PASSWORD` | `auth.readonly_password` |
+| `PROXYWEB_SECRET_KEY`        | `flask.SECRET_KEY` (session signing key) |
 
 **Per-server DSN** (replace `<SERVERNAME>` with the uppercase server key from config):
 
@@ -151,7 +166,31 @@ PROXYWEB_SERVER_CORE_0_PASSWORD=secret
 
 Env-defined servers exist only in memory. They never appear in the settings editor or Export, and are never written to `config.yml`. Server names may contain only letters, digits, `_` and `-`. Environment variable names can't contain `-`, so use `_` in names you want to configure. If `global.default_server` doesn't name an existing server, the first server is used.
 
-When running in Docker, place variables in a `.env` file mounted at `/app/.env` (or set `PROXYWEB_ENV_FILE` to a custom path). The entrypoint loads it automatically before startup.
+When running in Docker, place variables in a `.env` file mounted at `/app/.env` (or set `PROXYWEB_ENV_FILE` to a custom path). The entrypoint loads its `PROXYWEB_*` and `WEBSERVER_*` lines automatically before startup. The file is parsed as `KEY=value` lines (one pair of surrounding quotes is removed), never run as a shell script.
+
+### Security and safety settings
+
+| Variable | Default | Meaning |
+|---|---:|---|
+| `PROXYWEB_SESSION_IDLE_SECONDS` | 1800 | Sign out after this much inactivity |
+| `PROXYWEB_SESSION_MAX_SECONDS` | 28800 | Absolute session lifetime |
+| `PROXYWEB_LOGIN_ATTEMPTS` | 10 | Rejected passwords per client IP and window; more get HTTP 429 (successful sign-ins are not counted) |
+| `PROXYWEB_LOGIN_WINDOW` | 60 | Window in seconds. Counted in `data/login_attempts.json`, shared by all workers |
+| `PROXYWEB_STATE_DIR` | `data/` | Where the login attempt file and the query history (`history/`) live |
+| `WEBSERVER_TIMEOUT` | 90 | Gunicorn worker timeout in seconds; keep it above `PROXYWEB_QUERY_SECONDS` and the 60 s dump limit |
+| `PROXYWEB_REQUEST_BYTES` | 2097152 | Maximum request size |
+| `PROXYWEB_QUERY_SECONDS` | 30 | Read/write timeout for queries and SQL changes |
+| `PROXYWEB_RESULT_ROWS` | 5000 | Maximum rows returned by an editor query or report |
+| `PROXYWEB_EXPORT_BYTES` | 16777216 | Maximum size of a YAML export, database dump or CSV |
+| `PROXYWEB_SECURE_COOKIE` | off | Set to `1` when serving over HTTPS |
+| `PROXYWEB_ENFORCE_CSP` | off | Set to `1` to enforce the Content Security Policy (it is sent report-only by default) |
+
+- **Sessions** are signed cookies. Changing any `auth` setting (passwords, users, Okta) signs everyone out on their next request.
+- **Production servers:** set `servers.<name>.environment` to `production`, `staging`, `test` or `development` (Settings → server → Environment). Without it, a name containing `prod` counts as production. Production servers get the red header border (`global.prod_warning`). LOAD/SAVE commands on them run only after the server name is typed into the confirmation dialog (`global.prod_confirm_load_save`, default on).
+- **SQL editor:** statements other than a single SELECT are shown, formatted, in a review dialog before they run.
+- **Settings:** the structured editor never receives stored passwords, the signing key or the Okta client secret. A blank field keeps the stored value. Re-enter a DSN password when changing its host, port or user. Each save keeps a dated snapshot in `config/backups/` (the last ten) plus `config.yml.bak`; *Restore a backup* loads one into the raw editor for review.
+- **Concurrent edits:** a settings save or row edit based on data another user has changed since it was loaded is rejected with HTTP 409 instead of overwriting it. Reload and re-apply.
+- **Scripted clients:** every POST, including `/login` and `/logout`, needs the session's CSRF token (`_csrf_token` field or `X-CSRF-Token` header; the login page carries it in `<meta name="csrf-token">`). Logout is POST-only. API callers may send `If-Match: <revision>` with config writes and `matchOriginal: true` (with every original column value in `pkValues`) with row updates and deletes to opt in to the conflict check.
 
 ### Okta SSO (OIDC)
 
@@ -235,7 +274,7 @@ All values can be supplied via environment variables instead of the file (recomm
 
 - `disable_local_login: true` removes the password form and rejects password logins server-side, but **only while Okta is enabled** — if Okta is turned off the flag is ignored, so you can never lock yourself out.
 - Users who authenticate at Okta but belong to none of the configured groups are denied with "not authorized".
-- Behind a TLS-terminating reverse proxy, make sure the proxy sends `X-Forwarded-Proto: https` (and `X-Forwarded-Host`) and set `PROXYWEB_TRUST_PROXY=1`, which enables Werkzeug's `ProxyFix` for one proxy hop. The redirect URI then uses `https://` and matches the URI registered in Okta. Without it, SSO login fails, because ProxyWeb refuses to send an `http://` redirect URI. Only set it when a proxy is actually in front, since clients could otherwise spoof those headers.
+- Behind a TLS-terminating reverse proxy, make sure the proxy sends `X-Forwarded-Proto: https`, `X-Forwarded-Host` and `X-Forwarded-For` and set `PROXYWEB_TRUST_PROXY=1`, which enables Werkzeug's `ProxyFix` for one proxy hop (the login limit then counts the real client IP). The redirect URI then uses `https://` and matches the URI registered in Okta. Without it, SSO login fails, because ProxyWeb refuses to send an `http://` redirect URI. Only set it when a proxy is actually in front, since clients could otherwise spoof those headers.
 - The OIDC issuer and its endpoints **must use HTTPS** — ProxyWeb relies on TLS server validation in place of verifying the ID token signature, and rejects plain-`http` OIDC URLs. For local/dev only (e.g. the hermetic test stack's mock IdP) you can set `PROXYWEB_OKTA_ALLOW_HTTP=1` to allow `http` endpoints. **Never set this in production.**
 - The discovery document's `issuer` must match the configured `issuer`; a mismatch fails the flow closed.
 

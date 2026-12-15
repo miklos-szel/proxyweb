@@ -126,7 +126,7 @@ class TestDigestTextDisplay(unittest.TestCase):
         """The /api/table_data endpoint must return digest_text values including seeded long queries."""
         self._page()  # populate session
         body = self.s.get_table_data(self.SERVER, self.DATABASE, self.TABLE,
-                                      length="100")
+                                      length="100", **{"search[value]": "AND price IS NOT NULL"})
         self.assertGreater(body.get("recordsTotal", 0), 0,
                            "stats_mysql_query_digest should have rows")
         cols = body.get("column_names", [])
@@ -590,6 +590,8 @@ class TestCancelEditApostrophe(unittest.TestCase):
         s = ProxyWebSession()
         s.login()
         html = s.get(f"/{SERVER}/{DATABASE}/mysql_servers/").text
+        self.assertIn('src="/static/js/table.js"', html)
+        html += s.get("/static/js/table.js").text
         self.assertNotIn("data-original-values='${", html)
         self.assertIn("JSON.parse(row.dataset.originalValues", html)
 
