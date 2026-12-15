@@ -170,6 +170,114 @@ def exercise(browser, mobile):
     return failures
 
 
+# Every main page, as (path, (database, table) for table views else None).
+# The long table name exercises breadcrumb truncation.
+TOUR = [
+    ('/', None),
+    ('/proxysql_mysql/main/mysql_servers/', ('main', 'mysql_servers')),
+    ('/proxysql_mysql/main/mysql_query_rules_fast_routing/', ('main', 'mysql_query_rules_fast_routing')),
+    ('/proxysql_mysql/stats/stats_mysql_query_digest/', ('stats', 'stats_mysql_query_digest')),
+    ('/proxysql_mysql/config_diff/', None),
+    ('/proxysql_mysql/adhoc/', None),
+    ('/proxysql_mysql/query_history/', None),
+    ('/settings/edit/', None),
+    ('/proxysql_postgres/main/pgsql_servers/', ('main', 'pgsql_servers')),
+]
+TOUR_WIDTHS = (390, 1280, 1440, 1920)   # 390 collapses the navbar; the rest expand it
+AUDIT_WIDTHS = (390, 1440)
+
+
+def layout_problems(page, width, table_view):
+    """Layout invariants a human would notice but flow assertions don't:
+    the expanded navbar fits on one line, nothing overflows horizontally on a
+    phone, and the breadcrumb names this page's table (and only on table views)."""
+    m = page.evaluate("""() => {
+        const bar = document.querySelector('.navbar .container-fluid');
+        const crumb = document.querySelector('.current-location');
+        const r = crumb && crumb.getBoundingClientRect();
+        return {navOverflow: bar ? bar.scrollWidth - bar.clientWidth : 0,
+                navHeight: document.querySelector('.navbar')?.offsetHeight || 0,
+                pageOverflow: document.documentElement.scrollWidth - innerWidth,
+                crumbs: document.querySelectorAll('.current-location').length,
+                crumbText: crumb ? crumb.textContent.trim() : '',
+                crumbVisible: !!(r && r.width), crumbHeight: r ? r.height : 0,
+                crumbRight: r ? r.right : 0};
+    }""")
+    problems = []
+    if width >= 1200:
+        if m['navOverflow'] > 1:
+            problems.append(f"navbar overflows by {m['navOverflow']}px")
+        if m['navHeight'] > 90:
+            problems.append(f"navbar wraps ({m['navHeight']}px tall)")
+        if m['crumbVisible'] and (m['crumbHeight'] > 40 or m['crumbRight'] > width):
+            problems.append('breadcrumb wraps or is clipped')
+    elif m['pageOverflow'] > 1:
+        problems.append(f"page overflows horizontally by {m['pageOverflow']}px")
+    if not table_view and m['crumbs']:
+        problems.append(f"breadcrumb {m['crumbText']!r} on a page that is not a table view")
+    if table_view:
+        expected = ' / '.join(table_view)
+        if m['crumbs'] != 1 or m['crumbText'] != expected:
+            problems.append(f"breadcrumb {m['crumbText']!r}, expected {expected!r}")
+    return problems
+
+
+def login_problems(page):
+    m = page.evaluate("""() => {
+        const card = document.querySelector('.login-container, .login-card').getBoundingClientRect();
+        const v = document.querySelector('.version-link');
+        const vr = v && v.getBoundingClientRect();
+        return {offCentre: Math.abs(card.left + card.width / 2 - innerWidth / 2),
+                version: v ? [getComputedStyle(v).position, vr.right <= innerWidth, vr.bottom <= innerHeight,
+                              vr.left > innerWidth / 2] : null};
+    }""")
+    problems = []
+    if m['offCentre'] > 2:
+        problems.append(f"login card is {m['offCentre']:.0f}px off centre")
+    if m['version'] and m['version'] != ['fixed', True, True, True]:
+        problems.append(f"version label not fixed in the bottom-right corner: {m['version']}")
+    return problems
+
+
+def tour(browser):
+    """Visit every main page in both themes at phone and desktop widths and
+    check accessibility (axe) and layout on each."""
+    findings, problems, errors = [], [], []
+    for theme in ('light', 'dark'):
+        ctx = browser.new_context(viewport={'width': 1440, 'height': 900})
+        ctx.add_init_script(f"localStorage.setItem('proxyweb.theme', '{theme}')")
+        page = ctx.new_page()
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        page.set_default_timeout(8000)
+        for width in AUDIT_WIDTHS:
+            page.set_viewport_size({'width': width, 'height': 900})
+            page.goto(URL + '/login')
+            problems += [f'{theme} {width} /login: {p}' for p in login_problems(page)]
+            findings.extend(audit(page, f'tour {theme} {width} /login'))
+        page.fill('#username', 'admin')
+        page.fill('#password', 'admin42')
+        page.click('.btn-login')
+        page.wait_for_url(URL + '/')
+        for path, table_view in TOUR:
+            for width in TOUR_WIDTHS:
+                page.set_viewport_size({'width': width, 'height': 900})
+                page.goto(URL + path)
+                expect(page.locator('html')).to_have_attribute('data-bs-theme', theme)
+                if 'config_diff' in path:
+                    expect(page.locator('#total-tables')).not_to_have_text('-')
+                if table_view:
+                    page.wait_for_selector('#proxywebtable')
+                page.wait_for_timeout(300)
+                problems += [f'{theme} {width} {path}: {p}' for p in layout_problems(page, width, table_view)]
+                if width in AUDIT_WIDTHS:
+                    findings.extend(audit(page, f'tour {theme} {width} {path}'))
+        ctx.close()
+    for problem in problems:
+        print('layout:', problem, flush=True)
+    assert not errors, errors
+    return findings, problems
+
+
 if __name__ == '__main__':
     issues = []
     with sync_playwright() as pw:
@@ -180,5 +288,9 @@ if __name__ == '__main__':
         for mobile in (False, True):
             print(channel, 'mobile' if mobile else 'desktop', flush=True)
             issues.extend(exercise(browser, mobile))
+        print(channel, 'page tour', flush=True)
+        tour_findings, layout = tour(browser)
+        issues.extend(tour_findings)
         browser.close()
+    assert not layout, 'Layout problems reported above'
     assert not issues, 'Accessibility violations reported above'
