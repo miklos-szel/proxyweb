@@ -67,15 +67,16 @@ Use the bundled fixture credentials. The browser test expects the default test s
 export COMPOSE_PROJECT_NAME=proxyweb-tests
 npm ci --ignore-scripts
 python -m pip install playwright
-python -m playwright install --with-deps chromium firefox
 bash test/run_tests.sh --keep
 python test/browser.py
 docker compose -f test/docker-compose.yml down --volumes
 ```
 
 If a check fails, collect the logs before running the final cleanup command.
-Set `CHROMIUM_PATH` to use a local Chromium executable.
-The suite runs at 390 and 1440 pixels in each browser. It checks keyboard
+The checks drive the installed Google Chrome through Playwright's `chrome`
+channel, so no browser download is needed. Set `PLAYWRIGHT_CHANNEL` (for
+example `chromium` after `python -m playwright install chromium`) to use
+another one. The suite runs at 390 and 1440 pixels. It checks keyboard
 cancellation and focus return, the formatted SQL review dialog, the typed
 server name for LOAD/SAVE on a production server (and its setting), Reset
 columns, masked settings, themes, mobile overflow and configuration

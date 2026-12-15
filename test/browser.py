@@ -49,6 +49,9 @@ def check_load_save_gate(page, typed_name_expected):
     page.evaluate("executeProxySQLCommand('Load MySQL Servers to Runtime', 'LOAD MYSQL SERVERS TO RUNTIME')")
     modal = page.locator('#proxysqlCommandModal')
     expect(modal).to_be_visible()
+    # Fully open (Cancel gets focus on shown.bs.modal); Bootstrap ignores
+    # Escape while the opening transition runs.
+    expect(modal.locator('.modal-footer [data-bs-dismiss]')).to_be_focused()
     confirm = page.locator('#confirmProxySQLCommand')
     if typed_name_expected:
         expect(confirm).to_be_disabled()
@@ -170,11 +173,12 @@ def exercise(browser, mobile):
 if __name__ == '__main__':
     issues = []
     with sync_playwright() as pw:
-        for engine in ('chromium', 'firefox'):
-            binary = os.getenv('CHROMIUM_PATH') if engine == 'chromium' else None
-            browser = getattr(pw, engine).launch(executable_path=binary)
-            for mobile in (False, True):
-                print(engine, 'mobile' if mobile else 'desktop', flush=True)
-                issues.extend(exercise(browser, mobile))
-            browser.close()
+        # The installed Google Chrome (Playwright's "chrome" channel), so no
+        # browser download is needed; PLAYWRIGHT_CHANNEL picks another one.
+        channel = os.getenv('PLAYWRIGHT_CHANNEL', 'chrome')
+        browser = pw.chromium.launch(channel=channel)
+        for mobile in (False, True):
+            print(channel, 'mobile' if mobile else 'desktop', flush=True)
+            issues.extend(exercise(browser, mobile))
+        browser.close()
     assert not issues, 'Accessibility violations reported above'

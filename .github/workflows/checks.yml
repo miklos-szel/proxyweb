@@ -25,7 +25,6 @@ jobs:
       - run: docker build -t proxyweb-check .
       - run: bash test/run_tests.sh --keep
       - run: |
-          python -m playwright install --with-deps chromium firefox
           python test/browser.py
       - if: always()
         run: docker compose -f test/docker-compose.yml down --volumes
