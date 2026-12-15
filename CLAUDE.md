@@ -281,3 +281,4 @@ Rules:
 | SQL changes piped to the mysql CLI ran client commands: `\! <cmd>` executed a shell command on the ProxyWeb host and reported success; now `--binary-mode` | `TestMysqlClientCommandsDisabled` |
 | two workers kept separate login-attempt counters / a damaged state file must not block login; limiter now uses one flock-guarded JSON file | `TestFlaskRouteGuards.test_login_limiter_is_shared_and_prunes_expired_entries`, `test_corrupt_login_attempt_file_does_not_block_login` (unit) |
 | YAML parses the shipped all-digit `SECRET_KEY` placeholder as int, which Flask rejects | `TestFlaskRouteGuards.test_signing_key_is_str_and_never_empty` (unit) |
+| raw YAML save wrote the browser's CRLF line endings into `config.yml` (textarea submissions are always CRLF) | `TestSettingsSave.test_raw_save_stores_lf_line_endings` |

@@ -43,6 +43,17 @@ class TestSettingsSave(unittest.TestCase):
         self.assertEqual(resp.status_code, 200,
                          f"save returned {resp.status_code}; body: {resp.text!r}")
 
+    def test_raw_save_stores_lf_line_endings(self):
+        """Browsers submit textarea text with CRLF line endings, and the raw
+        YAML save wrote them to config.yml unchanged, so every save from the
+        raw editor turned the file into CRLF. It must be stored with LF."""
+        crlf = self._original_yaml.replace("\r\n", "\n").replace("\n", "\r\n")
+        payload = {"settings": crlf, "_csrf_token": self.s.csrf_token}
+        resp = self.s.session.post(f"{BASE_URL}/settings/save/", data=payload, timeout=10)
+        self.assertEqual(resp.status_code, 200, resp.text[:200])
+        saved = self.s.get("/settings/export/").json()["yaml"]
+        self.assertNotIn("\r", saved, "raw YAML save stored CRLF line endings")
+
     def test_save_invalid_yaml_returns_error(self):
         """Submitting broken YAML must return HTTP 400 (not 200 or 500)."""
         payload = {"settings": "not: valid: yaml: [[[", "_csrf_token": self.s.csrf_token}

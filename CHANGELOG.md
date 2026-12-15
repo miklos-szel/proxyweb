@@ -8,6 +8,11 @@ Tagged releases live at <https://github.com/miklos-szel/proxyweb/releases>.
 
 ## [Unreleased]
 
+### Fixed
+- Saving from the raw YAML editor stored the browser's CRLF line endings in
+  `config.yml`; it is now written with LF.
+- The default-credentials hint on the login page has readable contrast.
+
 ## [2.7.0] — 2026-12-15
 
 ### Security

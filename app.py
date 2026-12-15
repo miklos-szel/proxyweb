@@ -816,7 +816,8 @@ def render_settings(action):
         with open(config, "r") as f:
             config_file_content = config_file_original = f.read()
     if action == 'save':
-        raw = request.form.get("settings", "")
+        # Browsers submit textarea text with CRLF line endings; store LF.
+        raw = request.form.get("settings", "").replace("\r\n", "\n")
         try:
             # Validates before writing; on failure nothing was written.
             _backup_and_write_config(raw)
