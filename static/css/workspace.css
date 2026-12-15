@@ -136,6 +136,12 @@ dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 1rem; }
 [data-bs-theme=dark] .btn[class*="btn-outline-"]:is(:hover,:focus,.active,.show),
 [data-bs-theme=dark] .active>.page-link { background: #385676 !important; color: white !important; }
 [data-bs-theme=dark] .navbar-toggler-icon { filter: invert(1); }
+/* custom.css pins open dropdown toggles (an id rule) to --primary-color,
+   which is light in the dark theme: white on #b7d7fa. */
+[data-bs-theme=dark] :is(.dropdown-toggle.show, #quickQueriesBtn.show) {
+    background-color: #385676 !important; border-color: #385676 !important; color: #fff !important;
+}
+[data-bs-theme=dark] #skip-variables-modal :is(p, button[aria-label="Close"]) { color: var(--muted) !important; }
 /* Blocks with hard-coded light backgrounds (report headers, error page). */
 [data-bs-theme=dark] :is(.report-info,.report-stats,.help-text,.error-content) {
     background: var(--surface) !important; color: var(--ink) !important; border-color: var(--line) !important;

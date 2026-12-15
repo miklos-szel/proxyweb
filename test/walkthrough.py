@@ -190,12 +190,14 @@ def walkthrough(w):
     w.caption('Browse and search tables', 'Server-side paging keeps even large stats tables fast')
     w.click(page.locator('.dataTables_filter input').first, 200)
     w.type('mysql3', 120)
-    expect(page.locator('#proxywebtable tbody tr')).to_have_count(1)
+    # Data rows only: table.js keeps a hidden new-row template in the tbody.
+    rows = page.locator('#proxywebtable tbody tr:not(.new-row-template)')
+    expect(rows).to_have_count(1)
     w.pause(1600)
     w.shot('search')
     page.locator('.dataTables_filter input').first.fill('')
     page.locator('.dataTables_filter input').first.dispatch_event('input')
-    expect(page.locator('#proxywebtable tbody tr')).to_have_count(2)
+    expect(rows).to_have_count(2)
 
     w.caption('Show only the columns you need', 'Choices are remembered per table; Reset columns restores them')
     headers = page.locator('#proxywebtable thead th:not(.actions-header)')
@@ -232,8 +234,13 @@ def walkthrough(w):
     w.shot('sql-formatted')
     w.click(page.locator('#sqlEditorForm button[type=submit]'), 2200)
     expect(page.locator('.alert-success')).to_contain_text('rows returned')
-    w.caption('Query results', 'With row count and execution time')
-    w.pause(2200)
+    expect(page.locator('#proxywebtable tbody tr:not(.new-row-template)').first).to_be_in_viewport()
+    w.caption('Query results', 'Row count and execution time, results right below')
+    w.pause(1500)
+    if w.narrated:
+        # Bring the result card up so the caption at the bottom cannot cover the rows.
+        page.evaluate("document.getElementById('tableCard').scrollIntoView({behavior: 'smooth', block: 'center'})")
+    w.pause(2500)
     w.shot('sql-results')
 
     page.goto(URL + '/proxysql_mysql/main/mysql_servers/')

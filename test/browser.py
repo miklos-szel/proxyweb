@@ -8,7 +8,7 @@ URL = os.getenv('PROXYWEB_URL', 'http://127.0.0.1:5000')
 AXE = Path(__file__).resolve().parents[1] / 'node_modules/axe-core/axe.min.js'
 
 
-def audit(page, screen):
+def audit(page, screen, include=None):
     page.mouse.move(1, 1)
     page.wait_for_timeout(350)  # let hover and focus transitions finish before contrast checks
     # Paused transitions in Firefox can leave Animation.finished pending forever.
@@ -20,9 +20,9 @@ def audit(page, screen):
         }
     }''')
     page.add_script_tag(path=str(AXE))
-    findings = page.evaluate("""async () => (await axe.run(document, {
+    findings = page.evaluate("""async include => (await axe.run(include ? {include} : document, {
         runOnly: {type:'tag', values:['wcag2a', 'wcag2aa','wcag21a','wcag21aa','wcag22aa']}
-    })).violations.map(v => [v.id,v.impact,v.nodes.slice(0,12).map(n=>[n.target,n.failureSummary])])""")
+    })).violations.map(v => [v.id,v.impact,v.nodes.slice(0,12).map(n=>[n.target,n.failureSummary])])""", include)
     if findings:
         print(screen, findings, flush=True)
     return findings
@@ -240,12 +240,15 @@ def regressions(browser):
     # Keyboard: editing focuses the row; Escape cancels and returns focus.
     page.locator('.edit-btn').first.click()
     assert page.evaluate("!!document.activeElement.closest('tr.editing')"), 'edit mode did not focus the row'
-    # Export CSV while editing would include hidden columns.
-    page.locator('button', has_text='Export CSV').click()
-    expect(page.locator('#toast-region')).to_contain_text('before exporting')
     page.keyboard.press('Escape')
     expect(page.locator('tr.editing')).to_have_count(0)
     assert page.evaluate("document.activeElement.classList.contains('edit-btn')"), 'focus not returned to Edit'
+    # Export CSV while editing would include hidden columns.
+    page.locator('.edit-btn').first.click()
+    page.locator('button', has_text='Export CSV').click()
+    expect(page.locator('#toast-region')).to_contain_text('before exporting')
+    page.locator('tr.editing .cancel-row-btn').click()
+    expect(page.locator('tr.editing')).to_have_count(0)
 
     # Quick Queries submenus work from the keyboard and keep aria-expanded in sync.
     page.click('#sqlEditorToggle') if not page.locator('#sqlEditorCollapse.show').count() else None
@@ -292,7 +295,8 @@ def regressions(browser):
     page.goto(URL + '/settings/edit/')
     page.wait_for_selector('#server_0_name', state='attached')
     original = page.locator('#server_0_name').input_value()
-    page.evaluate("document.querySelectorAll('.server-collapse-btn').forEach(b => b.click())")
+    if not page.locator('#server_0_name').is_visible():   # server cards start expanded
+        page.locator('.server-collapse-btn').first.click()
     page.fill('#server_0_name', original + '_renamed')
     with page.expect_request('**/settings/test_connection/') as request:
         page.locator('button', has_text='Test Connection').first.click()
@@ -334,7 +338,10 @@ def regressions(browser):
     page.locator('ul[aria-labelledby="quickQueriesBtn"] .dropdown-submenu > .has-submenu').first.focus()
     page.keyboard.press('ArrowRight')
     page.wait_for_timeout(300)
-    findings.extend(audit(page, 'regressions dark quick-queries submenu'))
+    # Only the open menu: it covers the editor buttons below, which axe would
+    # report as too-small targets.
+    findings.extend(audit(page, 'regressions dark quick-queries submenu',
+                          include=[['#quickQueriesBtn'], ['ul[aria-labelledby="quickQueriesBtn"]'], ['.submenu.show']]))
     page.keyboard.press('Escape')
     page.goto(URL + '/proxysql_mysql/config_diff/')
     expect(page.locator('#total-tables')).not_to_have_text('-')
