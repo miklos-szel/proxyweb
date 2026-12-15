@@ -33,6 +33,24 @@ Tagged releases live at <https://github.com/miklos-szel/proxyweb/releases>.
   plain numbers.
 - Browser libraries and the Inter font are bundled under `static/vendor`
   instead of loaded from CDNs.
+- The container never serves with the shipped placeholder signing key: if it
+  cannot be replaced in `config.yml` (read-only or single-file mount), a random
+  key is used for that run.
+- Okta sign-in stamps the session with the same configuration it mapped the
+  role from, so a settings change during the token exchange invalidates it.
+- Fixed stored XSS in large (server-side paged) tables: cell values were
+  inserted as HTML, and `digest_text`'s own escaping was overridden.
+- Inline handlers in the config diff and Quick Queries passed values HTML-
+  escaped inside JS strings, which the browser decodes first: a quote in a
+  table, variable or `misc` category name could run script. Values are now
+  JSON-encoded, and `misc` category names must be identifiers.
+- SQL statement splitting follows SQLite (ProxySQL admin) quoting, where a
+  backslash does not escape a quote: `SELECT '\'; DELETE …` no longer
+  passes the read-only gate, and LOAD/SAVE after such a literal is detected.
+- OIDC discovery, token and userinfo requests no longer follow redirects.
+- Gunicorn refuses the shipped placeholder signing key (also when quoted in
+  YAML); the dev server, or `PROXYWEB_ALLOW_INSECURE_SECRET=1`, uses a
+  random per-process key instead.
 
 ### Added
 - Per-server `environment` (production, staging, test, development; default:
@@ -80,6 +98,37 @@ Tagged releases live at <https://github.com/miklos-szel/proxyweb/releases>.
 - The navbar breadcrumb showed the last table visited, possibly on another
   server, on pages that are not table views; it now appears on table views
   only.
+- After a SELECT, a one-line summary (rows returned, time) replaces the
+  repeated query, and longer results are scrolled into view.
+- The version label sits at the bottom of each page instead of floating over
+  the content.
+- Dark theme: report headers, help and error blocks and SQL editor line
+  numbers are readable. Outline button colours and report tables meet
+  contrast and keyboard requirements.
+- The typed-name guard for LOAD/SAVE on production also applies when a
+  comment precedes the command; the review dialog keeps `;` inside quoted
+  values intact.
+- Custom Quick Queries categories (`misc.<name>`) are listed again.
+- Settings: edits typed while a backup preview or the post-save reload is
+  loading are kept; Test Connection finds the stored password of a renamed
+  server; the page's revision always matches the text it shows.
+- Export CSV asks to finish a row edit first, which showed hidden columns.
+- `SELECT 'into outfile'` and similar literals no longer count as a write;
+  a row write is no longer reported as a conflict when its values contain
+  mysql's status text.
+- Server-side table page sizes respect `PROXYWEB_RESULT_ROWS`; the Docker
+  healthcheck uses a `WEBSERVER_PORT` set in a mounted `.env`.
+- Config diff: the Disk/Memory/Runtime columns stay pinned when scrolling
+  sideways (the Change column now follows them).
+- Quick Queries submenus work from the keyboard (arrows, Escape) with
+  `aria-expanded` kept in sync, and stay inside the menu on phones; dark
+  theme submenus, the Skip Variables modal, alerts and `NULL` pills are
+  readable.
+- Editing a row puts focus in the row (Enter/Escape work at once) and returns
+  it to the Edit button afterwards.
+- Editor scripts load deferred instead of blocking the first paint; tooltips
+  of replaced table pages are disposed; the column chooser refreshes once
+  per frame instead of per DOM change.
 
 ## [2.6.0] — 2026-12-07
 

@@ -550,6 +550,9 @@ function editRow(button) {
 
     // Add keyboard event listener for Enter/Esc
     attachRowKeydown(row, '.save-row-btn', '.cancel-row-btn');
+    // The focused Edit button was just replaced: put focus in the row so
+    // Enter/Escape (and Tab) keep working instead of starting from <body>.
+    row.querySelector('td:not(.edit-controls) :is(input, select, textarea)')?.focus();
 }
 
 function cancelEdit(button) {
@@ -727,8 +730,11 @@ function restoreEditControls(row) {
     const dataCells = row.querySelectorAll('td:not(.edit-controls)');
     const rowData = headerCells.map((_th, i) => extractCellValue(dataCells[i]));
     row.dataset.rowData = JSON.stringify(rowData);
+    const hadFocus = row.contains(document.activeElement) || document.activeElement === document.body;
     controlsCell.innerHTML = buildControlsHtml(columnNames, rowData, isTableEditable());
     document.querySelectorAll('.edit-btn').forEach(btn => btn.disabled = false);
+    // Return focus to this row's Edit button after save/cancel.
+    if (hadFocus) controlsCell.querySelector('.edit-btn')?.focus();
 
     // Re-initialize tooltips for the restored buttons
     initializeTooltips();
@@ -1064,6 +1070,15 @@ function setButtonLoading(button, isLoading) {
 }
 
 // Initialize Bootstrap tooltips
+// Before DataTables replaces a page of rows: dispose their tooltips while the
+// elements are still attached (afterwards they leak, and an open one stays
+// on screen).
+function disposeTableTooltips() {
+    document.querySelectorAll('#proxywebtable [data-bs-toggle="tooltip"]').forEach(el => {
+        bootstrap.Tooltip.getInstance(el)?.dispose();
+    });
+}
+
 function initializeTooltips() {
     // Dispose of old tooltips first to prevent duplicates
     const oldTooltips = document.querySelectorAll('[data-bs-toggle="tooltip"]');

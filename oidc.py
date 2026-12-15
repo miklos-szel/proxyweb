@@ -40,6 +40,14 @@ def _allow_http():
     return os.environ.get('PROXYWEB_OKTA_ALLOW_HTTP') == '1'
 
 
+def _refuse_redirect(resp):
+    """Never follow a redirect from the IdP's backchannel endpoints: it could
+    lead to plain http (bypassing require_https) or an internal address, and
+    this client relies on TLS instead of verifying the ID token signature."""
+    if 300 <= resp.status_code < 400:
+        raise OidcError(f"unexpected redirect ({resp.status_code}) from the identity provider")
+
+
 def require_https(url, what):
     """Reject non-https OIDC URLs unless http is explicitly opted into."""
     scheme = urlsplit(url).scheme
@@ -65,7 +73,8 @@ def get_provider_metadata(issuer):
         return cached[1]
     url = f"{issuer}/.well-known/openid-configuration"
     try:
-        resp = requests.get(url, timeout=HTTP_TIMEOUT)
+        resp = requests.get(url, timeout=HTTP_TIMEOUT, allow_redirects=False)
+        _refuse_redirect(resp)
         resp.raise_for_status()
         meta = resp.json()
     except Exception as e:
@@ -117,6 +126,7 @@ def exchange_code(meta, client_id, client_secret, code, redirect_uri):
                 'redirect_uri': redirect_uri,
             },
             timeout=HTTP_TIMEOUT,
+            allow_redirects=False,  # a 3xx then fails the status check below
         )
     except Exception as e:
         logging.error("OIDC token request failed: %s", e)
@@ -185,7 +195,9 @@ def fetch_userinfo(meta, access_token, expected_sub):
             endpoint,
             headers={'Authorization': f"Bearer {access_token}"},
             timeout=HTTP_TIMEOUT,
+            allow_redirects=False,
         )
+        _refuse_redirect(resp)
         resp.raise_for_status()
         claims = resp.json()
     except Exception as e:

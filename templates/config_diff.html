@@ -635,17 +635,17 @@ function displayDiff(diffData) {
                 html += `
                     <div class="action-buttons">
                         <button class="btn-action btn-action-runtime"
-                                onclick="executeTableCommand('${escapeAttr(table.table_name)}', 'LOAD TO RUNTIME')">
+                                onclick="executeTableCommand(${jsArg(table.table_name)}, 'LOAD TO RUNTIME')">
                             <i class="fas fa-play-circle"></i>
                             Load to Runtime
                         </button>
                         <button class="btn-action btn-action-disk"
-                                onclick="executeTableCommand('${escapeAttr(table.table_name)}', 'SAVE TO DISK')">
+                                onclick="executeTableCommand(${jsArg(table.table_name)}, 'SAVE TO DISK')">
                             <i class="fas fa-save"></i>
                             Save to Disk
                         </button>
                         <button class="btn-action btn-action-load-disk"
-                                onclick="executeTableCommand('${escapeAttr(table.table_name)}', 'LOAD FROM DISK')">
+                                onclick="executeTableCommand(${jsArg(table.table_name)}, 'LOAD FROM DISK')">
                             <i class="fas fa-download"></i>
                             Load from Disk
                         </button>
@@ -1003,13 +1003,16 @@ function buildUnifiedTable(tableName, rows, tableData) {
     });
 
     // Build table header
-    let html = `<table class="unified-config-table" aria-label="${escapeHtml(tableName)} configuration comparison">`;
+    let html = `<table class="unified-config-table" aria-label="${escapeAttr(tableName)} configuration comparison">`;
     html += '<thead><tr>';
 
     // Presence columns FIRST (left side)
-    html += '<th>Change</th><th class="presence-col">Disk</th>';
+    // Disk/Memory/Runtime stay the first three columns: the sticky CSS pins
+    // nth-child(1..3), so the Change column comes after them.
+    html += '<th class="presence-col">Disk</th>';
     html += '<th class="presence-col">Memory</th>';
     html += '<th class="presence-col">Runtime</th>';
+    html += '<th class="change-col">Change</th>';
 
     // Data columns
     columnArray.forEach(col => {
@@ -1080,7 +1083,7 @@ function buildUnifiedTable(tableName, rows, tableData) {
                     return; // Skip this group entirely
                 }
 
-                html += `<tr class="env-subrow"><td>Modified</td>`;
+                html += `<tr class="env-subrow">`;
 
                 // Presence cells - show which environments have this signature
                 envs.forEach((e, idx) => {
@@ -1093,6 +1096,7 @@ function buildUnifiedTable(tableName, rows, tableData) {
                         html += `<td class="presence-cell presence-no">✗</td>`;
                     }
                 });
+                html += '<td class="data-cell change-cell">Modified</td>';
 
                 // Data cells - use data from first env in group
                 const representativeEnv = group.envs[0];
@@ -1105,7 +1109,7 @@ function buildUnifiedTable(tableName, rows, tableData) {
                     const notInAllLayers = !(row.disk && row.memory && (row.runtime || runtimeNA));
                     const cellClass = (colInfo.hasDifference || (identCols.has(col) && notInAllLayers)) ? 'data-cell cell-diff' : 'data-cell';
                     const skipBtn = (col === 'variable_name' && window.configDiffCanEdit && envValue)
-                        ? `<button type="button" class="skip-var-inline-btn" onclick="quickSkipVariable('${escapeAttr(envValue)}')" title="Add ${escapeAttr(envValue)} to skip list" aria-label="Skip ${escapeAttr(envValue)}"><i class="fas fa-eye-slash"></i></button>`
+                        ? `<button type="button" class="skip-var-inline-btn" onclick="quickSkipVariable(${jsArg(envValue)})" title="Add ${escapeAttr(envValue)} to skip list" aria-label="Skip ${escapeAttr(envValue)}"><i class="fas fa-eye-slash"></i></button>`
                         : '';
                     html += `<td class="${cellClass}">${escapeHtml(envValue)}${skipBtn}</td>`;
                 });
@@ -1118,7 +1122,7 @@ function buildUnifiedTable(tableName, rows, tableData) {
                 row.disk && !row.memory ? 'Removed from memory' :
                 !row.memory && row.runtime ? 'Runtime only' :
                 !row.runtime && !runtimeNA ? 'Missing in runtime' : 'Unchanged';
-            html += `<tr><td>${label}</td>`;
+            html += '<tr>';
 
             // Presence cells
             html += `<td class="presence-cell ${row.disk ? 'presence-yes' : 'presence-no'}">
@@ -1134,6 +1138,7 @@ function buildUnifiedTable(tableName, rows, tableData) {
                             ${row.runtime ? '✓' : '✗'}
                          </td>`;
             }
+            html += `<td class="data-cell change-cell">${label}</td>`;
 
             // Data cells
             columnArray.forEach(col => {
@@ -1142,7 +1147,7 @@ function buildUnifiedTable(tableName, rows, tableData) {
                 const cellClass = (identCols.has(col) && notInAllLayers) ? 'data-cell cell-diff' : 'data-cell';
                 const val = colInfo.displayValue || '';
                 const skipBtn = (col === 'variable_name' && window.configDiffCanEdit && val)
-                    ? `<button type="button" class="skip-var-inline-btn" onclick="quickSkipVariable('${escapeAttr(val)}')" title="Add ${escapeAttr(val)} to skip list" aria-label="Skip ${escapeAttr(val)}"><i class="fas fa-eye-slash"></i></button>`
+                    ? `<button type="button" class="skip-var-inline-btn" onclick="quickSkipVariable(${jsArg(val)})" title="Add ${escapeAttr(val)} to skip list" aria-label="Skip ${escapeAttr(val)}"><i class="fas fa-eye-slash"></i></button>`
                     : '';
                 html += `<td class="${cellClass}">${escapeHtml(val)}${skipBtn}</td>`;
             });
@@ -1204,6 +1209,14 @@ function escapeHtml(text) {
 // attributes; use this variant when interpolating into attribute values.
 function escapeAttr(text) {
     return escapeHtml(text).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+// A value as a JS string literal for an inline handler: JSON escapes quotes
+// and backslashes for JS, escapeAttr protects the attribute. Quoting with
+// escapeAttr alone is not enough: the browser decodes &#39; before the
+// handler runs, so a ' in the value would end the JS string.
+function jsArg(value) {
+    return escapeAttr(JSON.stringify(String(value)));
 }
 
 function displayError(message) {

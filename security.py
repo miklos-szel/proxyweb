@@ -1,6 +1,7 @@
 """Authentication and request policy shared by all entry points."""
 import fcntl
 import hmac
+import secrets
 import json
 import logging
 import os
@@ -114,8 +115,20 @@ def can_write(server):
     return session.get("role") == "admin" and not mdb.get_read_only(server)
 
 
-def install(app, cfg):
-    app.config.update(SECRET_KEY=signing_key(cfg),
+def install(app, cfg, dev_server=False):
+    key = signing_key(cfg)
+    if key == PLACEHOLDER_SECRET_KEY:
+        # The placeholder is public: anyone could forge an admin session.
+        # entry.sh and `make install` replace it; a single-process dev server
+        # (or an explicit opt-in) gets a random key per process instead.
+        if not (dev_server or os.getenv("PROXYWEB_ALLOW_INSECURE_SECRET") == "1"):
+            raise mdb.ConfigValidationError(
+                "flask.SECRET_KEY is the shipped placeholder. Set PROXYWEB_SECRET_KEY "
+                "(or flask.SECRET_KEY) to a random value of at least 32 characters.")
+        key = secrets.token_hex(32)
+        logging.warning("flask.SECRET_KEY is the shipped placeholder; using a random key for "
+                        "this process, so sessions end when it restarts.")
+    app.config.update(SECRET_KEY=key,
                       SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
                       SESSION_COOKIE_SECURE=os.getenv("PROXYWEB_SECURE_COOKIE") == "1",
                       PERMANENT_SESSION_LIFETIME=positive_int("SESSION_IDLE_SECONDS", 1800),

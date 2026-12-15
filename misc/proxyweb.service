@@ -19,6 +19,8 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=strict
+# The service may only write config/ and data/. If PROXYWEB_STATE_DIR points
+# elsewhere, allow that directory in a drop-in (see README, "Systemd service").
 ReadWritePaths=/usr/local/proxyweb/config /usr/local/proxyweb/data
 
 [Install]

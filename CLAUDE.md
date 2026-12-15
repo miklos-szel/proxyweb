@@ -15,8 +15,9 @@ pip3 install -r requirements.txt
 # Run with Flask dev server
 python3 app.py
 
-# Run with gunicorn (production-like)
-gunicorn --chdir . wsgi:app -w 2 --threads 2 -b 0.0.0.0:5000
+# Run with gunicorn (production-like). It refuses the placeholder
+# flask.SECRET_KEY (12345678901234567890): set a random PROXYWEB_SECRET_KEY.
+PROXYWEB_SECRET_KEY=$(openssl rand -hex 32) gunicorn --chdir . wsgi:app -w 2 --threads 2 -b 0.0.0.0:5000
 ```
 
 Integration tests live under `test/` — see `test/README.md` for details. The suite runs inside a `test-runner` container on the Compose network, so Docker is the only host prerequisite.
@@ -281,4 +282,7 @@ Rules:
 | SQL changes piped to the mysql CLI ran client commands: `\! <cmd>` executed a shell command on the ProxyWeb host and reported success; now `--binary-mode` | `TestMysqlClientCommandsDisabled` |
 | two workers kept separate login-attempt counters / a damaged state file must not block login; limiter now uses one flock-guarded JSON file | `TestFlaskRouteGuards.test_login_limiter_is_shared_and_prunes_expired_entries`, `test_corrupt_login_attempt_file_does_not_block_login` (unit) |
 | YAML parses the shipped all-digit `SECRET_KEY` placeholder as int, which Flask rejects | `TestFlaskRouteGuards.test_signing_key_is_str_and_never_empty` (unit) |
-| raw YAML save wrote the browser's CRLF line endings into `config.yml` (textarea submissions are always CRLF) | `TestSettingsSave.test_raw_save_stores_lf_line_endings` |
+| raw YAML save wrote the browser's CRLF line endings into `config.yml` (textarea submissions are always CRLF) | `TestFlaskRouteGuards.test_raw_save_writes_lf_line_endings` (unit, checks the file bytes) |
+| `-vvv` echoes the statement before its status, so a value containing "Query OK, 0 rows affected" turned a successful row write into a 409 | `TestExecuteChangeCliOptions.test_stale_row_ignores_status_text_echoed_from_the_sql` (unit) |
+| the `INTO OUTFILE/DUMPFILE` read-only check matched inside literals and comments (`SELECT 'into outfile'` refused) | `TestFlaskRouteGuards.test_select_into_outfile_is_not_read_only` (unit) |
+| layout/contrast problems only a person would notice (navbar overflow at laptop widths, unreadable dark headers, stale breadcrumb, off-centre login, floating version label) | `test/browser.py` page tour |

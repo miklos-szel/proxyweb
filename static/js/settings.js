@@ -7,6 +7,8 @@
 const formState = {
     configData: {},
     revision: null,
+    uiEdits: 0,              // bumped on every structured-form edit
+    rawEdits: 0,             // bumped on every raw YAML edit
     serverCount: 0,
     nextServerIndex: 0,      // monotonically increasing; never decremented
     nextDsnIndex: {},        // per serverIndex; never decremented
@@ -59,15 +61,18 @@ function setupDirtyTracking() {
         uiForm.addEventListener('input', event => {
             if (event.target.id === 'theme') return;
             formState.dirty = true;
+            formState.uiEdits++;
             const section = event.target.closest('.ui-editor-section');
             if (section) section.dataset.changed = 'true';
         });
-        uiForm.addEventListener('change', event => { if (event.target.id !== 'theme') formState.dirty = true; });
+        uiForm.addEventListener('change', event => {
+            if (event.target.id !== 'theme') { formState.dirty = true; formState.uiEdits++; }
+        });
     }
     const rawTextarea = document.getElementById('settings-raw');
     if (rawTextarea) {
-        rawTextarea.addEventListener('input', () => { formState.dirty = true; formState.rawDirty = true; });
-        rawTextarea.addEventListener('change', () => { formState.dirty = true; formState.rawDirty = true; });
+        rawTextarea.addEventListener('input', () => { formState.dirty = true; formState.rawDirty = true; formState.rawEdits++; });
+        rawTextarea.addEventListener('change', () => { formState.dirty = true; formState.rawDirty = true; formState.rawEdits++; });
     }
 
     // Submitting the raw YAML form is a save — don't block the navigation
@@ -112,13 +117,15 @@ function togglePasswordVisibility(inputId, button) {
  * On success, stores the loaded configuration in the module-level state and updates the form to reflect it.
  * On failure, updates the UI with an error status indicating the configuration could not be loaded.
  */
-function loadConfig() {
+function loadConfig(keepEditsSince = null) {
     fetch('/settings/load_ui/')
         .then(jsonOrThrow)
         .then(data => {
             if (data.success) {
                 formState.revision = data.revision;
                 formState.configData = data.config;
+                // Edits typed while this reload was in flight win.
+                if (keepEditsSince !== null && formState.uiEdits !== keepEditsSince) return;
                 populateForm(data.config);
             }
         })
@@ -279,7 +286,9 @@ function populateForm(config) {
         miscContainer.innerHTML = ''; // Clear existing content
 
         const standardTypes = ['update_config', 'adhoc_report'];
-        const existingTypes = Object.keys(misc).filter(k => Array.isArray(misc[k]));
+        // Category names become element ids and handler arguments below; the
+        // server only accepts identifiers, so skip anything else (hand edits).
+        const existingTypes = Object.keys(misc).filter(k => Array.isArray(misc[k]) && /^[A-Za-z0-9_]+$/.test(k));
         const allTypes = [...new Set([...existingTypes, ...standardTypes])];
 
         allTypes.forEach(miscType => {
@@ -331,7 +340,7 @@ function createMiscSection(miscType) {
             <i class="${icon}"></i> ${label}
         </label>
         <div id="misc_${miscType}_container"></div>
-        <button type="button" class="btn btn-outline-primary btn-sm" onclick="addMiscCommand('${miscType}', null, true)" style="margin-top: 0.5rem;">
+        <button type="button" class="btn btn-outline-primary btn-sm" onclick="addMiscCommand(${escapeHtmlAttr(JSON.stringify(miscType))}, null, true)" style="margin-top: 0.5rem;">
             <i class="fas fa-plus"></i> Add Item
         </button>
     `;
@@ -383,9 +392,14 @@ function switchMode(mode, reload = true) {
  */
 function previewBackup(snapshot) {
     const load = async () => {
+        const edits = formState.rawEdits;
         try {
             const response = await fetch('/settings/export/?snapshot=' + encodeURIComponent(snapshot));
             const data = await jsonOrThrow(response);
+            if (formState.rawEdits !== edits) {
+                showNotification('The YAML changed while the backup was loading; your edits were kept.', 'warning');
+                return;
+            }
             const editor = document.getElementById('settings-raw');
             editor.value = data.yaml;
             editor.form.elements.revision.value = data.revision;
@@ -563,7 +577,9 @@ function testServerConnection(serverIndex, button) {
         host: getVal('host'),
         port: getVal('port') || '6032',
         user: getVal('user'),
-        server: document.getElementById(`server_${serverIndex}_name`).value,
+        // Stored passwords are keyed by the saved name, which a rename changes.
+        server: (document.querySelector(`[name="server_${serverIndex}_source"]`) || {}).value
+            || document.getElementById(`server_${serverIndex}_name`).value,
         passwd: (document.getElementById(`server_${serverIndex}_dsn_0_passwd`) || {}).value || '',
         db: getVal('db') || 'main',
     };
@@ -829,7 +845,7 @@ function addMiscCommand(type, data = null, markDirty = false) {
                       class="form-control" placeholder="SQL command or query" rows="3"></textarea>
         </div>
 
-        <button type="button" class="array-item-remove" onclick="removeMiscCommand(this, '${type}')" aria-label="Remove item">
+        <button type="button" class="array-item-remove" onclick="removeMiscCommand(this, ${escapeHtmlAttr(JSON.stringify(type))})" aria-label="Remove item">
             <i class="fas fa-times"></i>
         </button>
     `;
@@ -909,7 +925,9 @@ function saveSettings() {
             formState.dirty = false;
             formState.rawDirty = false;
             formState.revision = data.revision;
-            loadConfig();
+            // Reload to clear the password fields and refresh the revision,
+            // without discarding edits typed in the meantime.
+            loadConfig(formState.uiEdits);
             showSaveStatus('success', 'Success!', 'Your settings have been saved successfully');
         } else {
             showSaveStatus('error', 'Error', data.error || 'Failed to save settings');

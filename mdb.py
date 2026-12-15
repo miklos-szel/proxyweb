@@ -40,6 +40,8 @@ MAX_ROWS = int(os.getenv('PROXYWEB_RESULT_ROWS', '5000'))
 MAX_EXPORT = int(os.getenv('PROXYWEB_EXPORT_BYTES', '16777216'))
 if min(QUERY_TIMEOUT, MAX_ROWS, MAX_EXPORT) < 1:
     raise ValueError('Query timeout, row and export limits must be positive')
+# Rows per server-side DataTables page; base.html clamps its page sizes to it.
+MAX_PAGE_ROWS = min(MAX_ROWS, 1000)
 
 
 # Servers (e.g. ProxySQL 3.x admin) that rejected SET @@session.autocommit —
@@ -611,6 +613,14 @@ def validate_config_shape(cfg):
     # be supplied via PROXYWEB_OKTA_* env overrides instead of the file.
     if 'okta' in cfg['auth'] and not isinstance(cfg['auth']['okta'], dict):
         raise ConfigValidationError("Config section 'auth.okta' must be a mapping")
+    # misc category names become element ids and JS identifiers in the UI.
+    for name in cfg['misc']:
+        if not MISC_KEY_RE.fullmatch(str(name)):
+            raise ConfigValidationError(
+                f"misc category {name!r} may only contain letters, digits and '_'")
+
+
+MISC_KEY_RE = re.compile(r'[A-Za-z0-9_]+')
 
 
 OKTA_DEFAULT_SCOPES = "openid profile email groups"
@@ -1656,8 +1666,7 @@ def get_table_content_paginated(db, server, database, table,
                                 search_value='',
                                 order_column=0, order_dir='asc'):
     """Return a page of rows for DataTables server-side processing."""
-    MAX_LENGTH = min(MAX_ROWS, 1000)
-    length = min(max(int(length), 1), MAX_LENGTH)
+    length = min(max(int(length), 1), MAX_PAGE_ROWS)
     start = max(int(start), 0)
     if order_dir not in ('asc', 'desc'):
         order_dir = 'asc'
@@ -1963,8 +1972,12 @@ def execute_change(db, server, sql, check_match=False):
         if check_match:
             args.insert(0, '-vvv')
         proc = _run_mysql_cli(server, 'mysql', args, input_sql=sql, timeout=QUERY_TIMEOUT)
-        if check_match and not proc.returncode and re.search(rb'^Query OK, 0 rows affected', proc.stdout, re.M):
-            return STALE_ROW
+        if check_match and not proc.returncode:
+            # -vvv echoes the statement before its status, so a value in the
+            # SQL can contain a "Query OK" line: only the last one is real.
+            statuses = re.findall(rb'^Query OK, (\d+) rows? affected', proc.stdout, re.M)
+            if statuses and statuses[-1] == b'0':
+                return STALE_ROW
     except FileNotFoundError:
         logging.error("mysql CLI binary not found in PATH")
         return "ERROR: mysql client binary not found in PATH (install default-mysql-client)"

@@ -1,5 +1,16 @@
 document.addEventListener('DOMContentLoaded', () => {
     const field = document.getElementById('sql');
+    if (!field) return;
+    // Bound before CodeMirror so Clear works even if the editor fails to load.
+    document.getElementById('clearQuery').onclick = () => {
+        if (window.sqlEditor) {
+            window.sqlEditor.setValue('');
+            window.sqlEditor.focus();
+        } else {
+            field.value = '';
+            field.focus();
+        }
+    };
     const form = field.form;
     const run = () => form.requestSubmit();
     const editor = window.sqlEditor = CodeMirror.fromTextArea(field, {
@@ -14,10 +25,6 @@ document.addEventListener('DOMContentLoaded', () => {
         requestAnimationFrame(() => { editor.refresh(); editor.focus(); });
     });
     new ResizeObserver(() => editor.refresh()).observe(document.getElementById('sqlEditorCollapse'));
-    document.getElementById('clearQuery').onclick = () => {
-        editor.setValue('');
-        editor.focus();
-    };
     document.getElementById('formatQuery').onclick = () => {
         try {
             const formatted = sqlFormatter.format(editor.getValue(), {language: 'mysql'});

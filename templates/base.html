@@ -83,19 +83,18 @@
                             }
                         }
                     };
-                    dtConfig.lengthMenu = [[25, 50, 100, 500], [25, 50, 100, 500]];
+                    // Never offer or request more rows than the server returns per page.
+                    const pageCap = {{ page_rows_cap | default(1000) }};
+                    const pageSizes = [...new Set([25, 50, 100, 500].map(n => Math.min(n, pageCap)))];
+                    dtConfig.lengthMenu = [pageSizes, pageSizes];
+                    dtConfig.pageLength = Math.min(dtConfig.pageLength || 100, pageCap);
 
-                    // digest_text column: replicate Jinja truncation logic in JS
-                    var colDefs = [{
-                        targets: '_all',
-                        render: function(data, type) {
-                            if (type === 'display' && (data === null || data === undefined)) {
-                                return '<span class="null-value" data-null="true">NULL</span>';
-                            }
-                            return data;
-                        }
-                    }];
+                    // Cell values arrive as raw JSON and DataTables inserts display
+                    // output as HTML, so every renderer must escape. The first
+                    // matching columnDefs entry wins: specific columns go first.
+                    var colDefs = [];
                     if (typeof tableColumnNames !== 'undefined') {
+                        // digest_text: replicate the Jinja truncation in JS.
                         var digestIdx = tableColumnNames.indexOf('digest_text');
                         if (digestIdx !== -1) {
                             colDefs.push({
@@ -125,8 +124,21 @@
                             });
                         }
                     }
+                    colDefs.push({
+                        targets: '_all',
+                        render: function(data, type) {
+                            if (type !== 'display') return data;
+                            if (data === null || data === undefined) {
+                                return '<span class="null-value" data-null="true">NULL</span>';
+                            }
+                            return $('<span>').text(String(data)).html();
+                        }
+                    });
                     dtConfig.columnDefs = colDefs;
 
+                    dtConfig.preDrawCallback = function() {
+                        disposeTableTooltips();
+                    };
                     dtConfig.drawCallback = function() {
                         enableInlineEditing();
                         initializeTooltips();

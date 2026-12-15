@@ -1,12 +1,49 @@
-// True when any statement in ``sql`` is a ProxySQL LOAD or SAVE command.
+// Split SQL into statements at semicolons outside quotes and comments, so a
+// ';' inside a value (SET comment = 'a;b') stays where it is. SQLite rules, as
+// in ProxySQL's admin interface: only a doubled quote escapes one.
+function splitStatements(sql) {
+    const out = [];
+    let cur = '';
+    for (let i = 0; i < sql.length; i++) {
+        const c = sql[i];
+        if (c === "'" || c === '"' || c === '`') {
+            let j = i + 1;
+            while (j < sql.length) {
+                if (sql[j] === c) { if (sql[j + 1] === c) { j += 2; continue; } break; }
+                j++;
+            }
+            cur += sql.slice(i, j + 1); i = j;
+        } else if (c === '-' && sql[i + 1] === '-' || c === '#') {
+            const j = sql.indexOf('\n', i);
+            const end = j < 0 ? sql.length : j;
+            cur += sql.slice(i, end); i = end - 1;
+        } else if (c === '/' && sql[i + 1] === '*') {
+            const j = sql.indexOf('*/', i + 2);
+            const end = j < 0 ? sql.length : j + 2;
+            cur += sql.slice(i, end); i = end - 1;
+        } else if (c === ';') {
+            out.push(cur); cur = '';
+        } else {
+            cur += c;
+        }
+    }
+    out.push(cur);
+    return out.map(s => s.trim()).filter(Boolean);
+}
+
+// Leading comments and whitespace, which may precede a statement's verb.
+const LEADING_COMMENTS = /^(?:\s+|\/\*[\s\S]*?\*\/|--[^\n]*(?:\n|$)|#[^\n]*(?:\n|$))*/;
+
+// True when any statement in ``sql`` is a ProxySQL LOAD or SAVE command,
+// also when comments precede it.
 function hasLoadSave(sql) {
-    return (sql || '').split(';').some(statement => /^\s*(LOAD|SAVE)\b/i.test(statement));
+    return splitStatements(sql || '').some(s => /^(LOAD|SAVE)\b/i.test(s.replace(LEADING_COMMENTS, '')));
 }
 
 // One statement per line; the review dialogs use it when sql-formatter is
 // unavailable or cannot parse ProxySQL-only syntax such as LOAD ... TO RUNTIME.
 function statementPerLine(sql) {
-    return sql.split(';').map(s => s.trim()).filter(Boolean).map(s => s + ';').join('\n');
+    return splitStatements(sql).map(s => s + ';').join('\n');
 }
 
 function formatSqlForReview(sql) {
@@ -105,8 +142,9 @@ document.addEventListener('DOMContentLoaded', () => {
             if (preview.read_only === true) return submit();
             setButtonLoading(button, false);
             if (isPageReadOnly) return showNotification('Read-only access permits single SELECT queries only.', 'warning');
-            confirmAction('Review SQL changes', formatSqlForReview(sql), 'Execute changes', submit,
-                hasLoadSave(sql), true);
+            // The server's parser decides; hasLoadSave() is only a fallback.
+            const loadSave = typeof preview.load_save === 'boolean' ? preview.load_save : hasLoadSave(sql);
+            confirmAction('Review SQL changes', formatSqlForReview(sql), 'Execute changes', submit, loadSave, true);
         } catch (error) {
             setButtonLoading(button, false);
             showNotification(error.message, 'error');

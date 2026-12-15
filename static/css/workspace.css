@@ -30,6 +30,9 @@ dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 1rem; }
 .column-grip { position: absolute; inset: 0 0 0 auto; width: 8px; border-right: 1px solid var(--line); cursor: col-resize; touch-action: none; }
 .CodeMirror { border: 1px solid var(--line); font-size: 15px; line-height: 1.6; border-radius: .45rem; }
 .CodeMirror-focused { outline: 2px solid #2279aa; }
+/* Vendored CodeMirror themes dim line numbers (and dark comments) below 4.5:1. */
+.CodeMirror-linenumber { color: #6e6e6e; }
+.cm-s-material-darker :is(.CodeMirror-linenumber, .cm-comment) { color: #9a9a9a !important; }
 :focus-visible { outline: 3px solid #1977b0 !important; outline-offset: 3px; }
 .modal-content, .modal-body { max-height: 90vh; overflow: auto; }
 .btn.btn-primary { background: #335274; color: white; border-color: #335274; }
@@ -100,6 +103,13 @@ dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 1rem; }
 .notification-toast .btn-close { min-width: 32px; min-height: 32px; flex-shrink: 0; }
 #confirmActionBody { white-space: pre-wrap; overflow-wrap: anywhere; }
 .btn.btn-outline-secondary { color: #435770; }
+/* Outline buttons with 4.5:1 text (Bootstrap's danger red and the app's info
+   blue are 4.3:1 and 2.9:1); variables keep the white-on-colour hover state. */
+.btn-outline-danger { --bs-btn-color: #b02a37; --bs-btn-border-color: #b02a37;
+    --bs-btn-hover-bg: #b02a37; --bs-btn-hover-border-color: #b02a37; --bs-btn-active-bg: #b02a37; }
+.btn-outline-info { border-color: #3b6f86; color: #3b6f86; }
+.btn-outline-info:hover { background-color: #3b6f86; border-color: #3b6f86; color: #fff; }
+[data-bs-theme=dark] .btn.btn-outline-info { color: #8fc3d9; border-color: #8fc3d9; }
 .btn.btn-outline-secondary:hover { color: white; background: #435770; }
 #add-row-container .btn-success, .btn-action.btn-action-runtime { background: #106650; }
 #add-row-container { margin-bottom: 0 !important; }
@@ -126,6 +136,29 @@ dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 1rem; }
 [data-bs-theme=dark] .btn[class*="btn-outline-"]:is(:hover,:focus,.active,.show),
 [data-bs-theme=dark] .active>.page-link { background: #385676 !important; color: white !important; }
 [data-bs-theme=dark] .navbar-toggler-icon { filter: invert(1); }
+/* Blocks with hard-coded light backgrounds (report headers, error page). */
+[data-bs-theme=dark] :is(.report-info,.report-stats,.help-text,.error-content) {
+    background: var(--surface) !important; color: var(--ink) !important; border-color: var(--line) !important;
+}
+[data-bs-theme=dark] .report-info:hover { background: #26384c !important; }
+[data-bs-theme=dark] :is(.report-info h6,.help-text h5) { color: var(--ink) !important; }
+[data-bs-theme=dark] :is(.report-info p,.help-text p,.report-stats) { color: var(--muted) !important; }
+[data-bs-theme=dark] .error-content h3 { color: #ffaba9 !important; }
+/* Remaining light-only components: Quick Queries submenus, the Skip
+   Variables modal, settings list items and alerts, NULL pills, breadcrumb. */
+[data-bs-theme=dark] :is(.submenu,#skip-variables-modal > div,.array-item,.error-card) {
+    background: var(--surface) !important; color: var(--ink) !important; border-color: var(--line) !important;
+}
+[data-bs-theme=dark] :is(.dropdown-item.has-submenu.active,.submenu .dropdown-item:hover,.submenu .dropdown-item:focus) {
+    background: #314868 !important; color: #fff !important;
+}
+[data-bs-theme=dark] .dropdown-item.has-submenu::after { color: var(--muted) !important; }
+[data-bs-theme=dark] :is(.alert-success,.alert-success-custom) { background: #123a33 !important; color: #c3f2df !important; }
+[data-bs-theme=dark] .alert-danger { background: #3d1f1d !important; color: #ffd0cb !important; }
+[data-bs-theme=dark] .alert-info { background: #18324a !important; color: #d3e7fb !important; }
+[data-bs-theme=dark] :is(.alert-success,.alert-success-custom,.alert-danger,.alert-info) :is(h4,h5,strong,span,p) { color: inherit !important; }
+[data-bs-theme=dark] .null-value { background: #26384c; color: #c1ccda; }
+[data-bs-theme=dark] .current-location { background: #26384c; color: var(--ink); }
 [data-bs-theme=dark] .modal-sql-pre { background: #152335 !important; color: var(--ink) !important; border-color: var(--line) !important; }
 @media (max-width: 768px) {
     .ui-editor-section-header { flex-wrap: wrap; gap: .75rem; }
@@ -133,8 +166,11 @@ dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 1rem; }
     .table-header .stat-item:nth-child(-n+2) { display: none; }
     .table-header .table-stats { flex-direction: row; flex-wrap: wrap; gap: 1rem; }
 }
-/* Stays fixed bottom-right (custom.css); only darker for readable contrast. */
-.version-link { color: var(--muted); }
+/* Version label at the bottom of each page, below the content rather than
+   floating over it. Absolute (not static) so it stays out of the centred
+   flex layout of the login and error pages. */
+body { position: relative; min-height: 100vh; padding-bottom: 1.75rem; }
+.version-link { position: absolute; right: 8px; bottom: 4px; color: var(--muted); }
 @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
     .fade-in { opacity: 1 !important; }

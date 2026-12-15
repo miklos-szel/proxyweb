@@ -105,6 +105,7 @@ def inject_prod_warning():
     return {
         'environment': environment,
         'export_limit': mdb.MAX_EXPORT,
+        'page_rows_cap': mdb.MAX_PAGE_ROWS,
         'prod_warning_enabled': prod_warning,
         'filter_tables_enabled': filter_tables,
         'prod_confirm_enabled': prod_confirm,
@@ -185,7 +186,7 @@ for key in flask_custom_config['flask']:
     app.config[key] = flask_custom_config['flask'][key]
 # Cookie/session policy and SECRET_KEY as str (YAML parses an all-digit key as
 # int; Flask requires str/bytes).
-security.install(app, flask_custom_config)
+security.install(app, flask_custom_config, dev_server=__name__ == '__main__')
 
 
 def _okta_redirect_uri():
@@ -237,11 +238,9 @@ def _split_sql_statements(sql):
         c = sql[i]
         if quote is not None:
             buf.append(c)
-            if c == '\\' and quote in ("'", '"') and i + 1 < n:
-                # backslash escape inside a MySQL string literal
-                buf.append(sql[i + 1])
-                i += 2
-                continue
+            # ProxySQL's admin interface is SQLite: only a doubled delimiter
+            # escapes a quote and a backslash is an ordinary character, so
+            # '\' ends a literal (MySQL rules would hide what follows it).
             if c == quote:
                 if i + 1 < n and sql[i + 1] == quote:
                     # doubled delimiter ('' / "" / ``) is an escaped quote
@@ -299,8 +298,18 @@ def _is_read_only_sql(sql):
     statements = _split_sql_statements(sql)
     if len(statements) != 1:
         return False
+    # Look for an export clause in the code only, not inside literals,
+    # quoted identifiers or comments (SELECT 'into outfile' is a read).
+    code = _SQL_QUOTED_OR_COMMENT.sub(' ', statements[0])
     return bool(re.match(r'^\s*SELECT\b', statements[0], re.I)
-                and not re.search(r'\bINTO\s+(OUTFILE|DUMPFILE)\b', statements[0], re.I))
+                and not re.search(r'\bINTO\s+(OUTFILE|DUMPFILE)\b', code, re.I))
+
+
+# String literals and quoted identifiers with SQLite escaping (doubled
+# delimiter only; ProxySQL's admin interface is SQLite) and comments, for
+# scanning SQL keywords outside them.
+_SQL_QUOTED_OR_COMMENT = re.compile(
+    r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|`(?:[^`]|``)*`|--[^\n]*|#[^\n]*|/\*.*?\*/", re.S)
 
 
 def login_required(f):
@@ -585,7 +594,10 @@ def okta_callback():
     Every failure redirects back to /login with a fixed sso_error code; the
     details are only logged server-side.
     """
-    okta_cfg = mdb.get_okta_config(mdb.get_config(config))
+    # One config snapshot for role mapping and the session stamp: a change
+    # made during the token exchange must invalidate this grant.
+    cfg = _get_request_config()
+    okta_cfg = mdb.get_okta_config(cfg)
     if not okta_cfg['enabled']:
         return redirect(url_for('login', sso_error='disabled'))
 
@@ -632,7 +644,7 @@ def okta_callback():
 
     # Fresh session before granting access (session-fixation defense); a new
     # csrf_token is minted by ensure_csrf_token on the next request.
-    security.sign_in(_get_request_config(), role, claims.get('email') or claims.get('sub'))
+    security.sign_in(cfg, role, claims.get('email') or claims.get('sub'))
     return redirect(url_for('render_list_dbs'))
 
 
@@ -689,8 +701,13 @@ def render_show_table_content(server, database="main", table="global_variables")
 @app.post('/api/sql_preview')
 @login_required
 def sql_preview():
+    """Classify editor SQL with the server's parser (the same statement
+    boundaries ProxySQL's SQLite admin will see): a single read-only SELECT
+    runs directly; LOAD/SAVE gets the production typed-name confirmation."""
     sql = request.form.get("sql", "")
-    return jsonify(read_only=_is_read_only_sql(sql))
+    statements = _split_sql_statements(sql)
+    return jsonify(read_only=_is_read_only_sql(sql),
+                   load_save=any(re.match(r'^\s*(LOAD|SAVE)\b', s, re.I) for s in statements))
 
 
 @app.route('/<server>/<database>/<table>/sql/', methods=['POST'])
@@ -849,10 +866,12 @@ def render_settings(action):
     return render_template("settings.html", config_file_content=config_file_content, message=message,
                            env_servers=env_servers, save_error=save_error,
                            config_file_original=config_file_original,
-                           # A rejected save keeps the revision it was edited
-                           # against, so a retry still detects a concurrent save.
+                           # The revision of the exact text shown (not a re-read
+                           # that could already include another save); a rejected
+                           # save keeps the revision it was edited against.
                            revision=(request.form.get('revision', '') if save_error
-                                     else config_store.revision(Path(config).read_text(), app.secret_key)),
+                                     else g.get('revision') if action == 'save'
+                                     else config_store.revision(config_file_original, app.secret_key)),
                            backups=[f.name for f in config_store.snapshots(config)]), (
                                409 if g.get('conflict') else 400 if save_error else 200)
 

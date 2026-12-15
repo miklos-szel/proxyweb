@@ -85,7 +85,16 @@ $(function () {
     }
     table.addEventListener('click', inspect);
     table.addEventListener('keydown', inspect);
-    $(table).on('draw.dt', refresh);
-    new MutationObserver(refresh).observe(table.tBodies[0], {childList:true, subtree:true});
+    // One refresh per frame however many redraw/edit mutations arrive: each
+    // refresh walks every cell, so running it per mutation was O(rows x cols)
+    // several times per draw.
+    let scheduled = false;
+    const schedule = () => {
+        if (scheduled) return;
+        scheduled = true;
+        requestAnimationFrame(() => { scheduled = false; refresh(); });
+    };
+    $(table).on('draw.dt', schedule);
+    new MutationObserver(schedule).observe(table.tBodies[0], {childList:true, subtree:true});
     refresh();
 });

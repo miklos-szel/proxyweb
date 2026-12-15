@@ -93,6 +93,16 @@ sudo make install
 
 Visit `http://<host>:5000/settings/edit/` to configure the server connection. Optional environment overrides (such as `WEBSERVER_PORT` or `PROXYWEB_*` variables) can be placed in `/usr/local/proxyweb/.env` and applied with `sudo systemctl restart proxyweb`. To remove the service and installation directory, run `sudo make uninstall`.
 
+The service runs with `ProtectSystem=strict` and may only write `/usr/local/proxyweb/config` and `/usr/local/proxyweb/data`. If you set `PROXYWEB_STATE_DIR` (login attempt counter) to another directory, create it for the `proxyweb` user and allow it in a drop-in:
+
+```bash
+sudo install -d -o proxyweb -g proxyweb -m 0700 /var/lib/proxyweb
+sudo systemctl edit proxyweb      # add the two lines below, then save
+#   [Service]
+#   ReadWritePaths=/var/lib/proxyweb
+sudo systemctl restart proxyweb
+```
+
 ### Remote ProxySQL access
 
 ProxySQL only allows local admin connections by default. To enable remote access:
