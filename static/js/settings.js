@@ -52,6 +52,18 @@ document.addEventListener('DOMContentLoaded', function() {
 });
 
 /**
+ * Record a user edit made by a structural control (add/remove server, DSN,
+ * hide-table, skip-variable or misc entry). Typing is counted by the input
+ * listeners; these controls change the DOM without any input event, so they
+ * must bump uiEdits too, or a reload in flight would restore the old state
+ * over them. Form population never calls this.
+ */
+function markUiDirty() {
+    formState.dirty = true;
+    formState.uiEdits++;
+}
+
+/**
  * Warn before leaving the page with unsaved edits. The flag is set by user
  * input on either editor and cleared on save, reset, and import.
  */
@@ -122,10 +134,13 @@ function loadConfig(keepEditsSince = null) {
         .then(jsonOrThrow)
         .then(data => {
             if (data.success) {
+                // Edits made while this reload was in flight win. Then the form
+                // stays on the state it was edited from, so it keeps the revision
+                // it was loaded or saved with: a later save must not pair a
+                // newer revision with settings that do not include that revision.
+                if (keepEditsSince !== null && formState.uiEdits !== keepEditsSince) return;
                 formState.revision = data.revision;
                 formState.configData = data.config;
-                // Edits typed while this reload was in flight win.
-                if (keepEditsSince !== null && formState.uiEdits !== keepEditsSince) return;
                 populateForm(data.config);
             }
         })
@@ -439,7 +454,7 @@ function addServer(serverName = '', serverData = null, markDirty = false) {
     const container = document.getElementById('servers_container');
     const serverIndex = formState.nextServerIndex++;
     formState.serverCount++;
-    if (markDirty) formState.dirty = true;
+    if (markDirty) markUiDirty();
 
     const serverCard = document.createElement('div');
     serverCard.className = 'server-card';
@@ -561,7 +576,7 @@ function removeServer(serverId) {
     if (serverCard) {
         serverCard.remove();
         formState.serverCount--;
-        formState.dirty = true;
+        markUiDirty();
         // formState.nextServerIndex is not decremented; server_count input keeps the
         // highest-ever-assigned index + 1 so the backend's range() covers all
         // remaining entries even when they are non-sequential
@@ -756,7 +771,7 @@ function addHideTable(section, value = '', markDirty = false) {
         formState.nextHideTableIndex[section] = 0;
     }
     const index = formState.nextHideTableIndex[section]++;
-    if (markDirty) formState.dirty = true;
+    if (markDirty) markUiDirty();
 
     const item = document.createElement('div');
     item.className = 'array-item';
@@ -776,7 +791,7 @@ function addGlobalSkipVariable(value = '', markDirty = false) {
     if (!container) return;
 
     const index = formState.nextSkipVarIndex++;
-    if (markDirty) formState.dirty = true;
+    if (markDirty) markUiDirty();
 
     const item = document.createElement('div');
     item.className = 'array-item';
@@ -793,7 +808,7 @@ function addGlobalSkipVariable(value = '', markDirty = false) {
 
 function removeArrayItem(button) {
     button.parentElement.remove();
-    formState.dirty = true;
+    markUiDirty();
 }
 
 function addMiscCommand(type, data = null, markDirty = false) {
@@ -810,7 +825,7 @@ function addMiscCommand(type, data = null, markDirty = false) {
 
     const index = formState.nextMiscIndex[type]++;
     formState.miscCount[type]++;
-    if (markDirty) formState.dirty = true;
+    if (markDirty) markUiDirty();
 
     // Create hidden counter if it doesn't exist
     let counter = document.getElementById(`misc_${type}_count`);
@@ -875,7 +890,7 @@ function addMiscCommand(type, data = null, markDirty = false) {
 function removeMiscCommand(button, type) {
     button.parentElement.remove();
     formState.miscCount[type]--;
-    formState.dirty = true;
+    markUiDirty();
     // formState.nextMiscIndex[type] is not decremented; the hidden counter keeps the
     // highest-ever-assigned index + 1 so the backend's range() covers all
     // remaining entries even when they are non-sequential
@@ -907,6 +922,9 @@ function setupFormHandlers() {
 function saveSettings() {
     const form = document.getElementById('settings-form');
     const formData = new FormData(form);
+    // The edit count the submitted values correspond to; anything counted
+    // after this was typed while the request was pending.
+    const editsAtSubmit = formState.uiEdits;
     formData.set('revision', formState.revision);
     const submitBtn = form.querySelector('button[type="submit"]');
 
@@ -922,12 +940,18 @@ function saveSettings() {
     .then(jsonOrThrow)
     .then(data => {
         if (data.success) {
-            formState.dirty = false;
             formState.rawDirty = false;
             formState.revision = data.revision;
-            // Reload to clear the password fields and refresh the revision,
-            // without discarding edits typed in the meantime.
-            loadConfig(formState.uiEdits);
+            if (formState.uiEdits === editsAtSubmit) {
+                formState.dirty = false;
+                // Reload to clear the password fields and refresh the form.
+                loadConfig(editsAtSubmit);
+            } else {
+                // Edited while saving: keep those edits and leave the form
+                // unsaved. The revision is that of our own save, which they
+                // were made on top of, so saving them again is checked against it.
+                formState.dirty = true;
+            }
             showSaveStatus('success', 'Success!', 'Your settings have been saved successfully');
         } else {
             showSaveStatus('error', 'Error', data.error || 'Failed to save settings');

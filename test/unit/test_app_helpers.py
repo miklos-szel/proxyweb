@@ -524,7 +524,10 @@ class TestEntrypoint(unittest.TestCase):
         return self.args[self.args.index(name) + 1]
 
     def test_placeholder_never_in_effect(self):
-        for value in (self.PLACEHOLDER, f'"{self.PLACEHOLDER}"', f"'{self.PLACEHOLDER}'"):
+        # A trailing comment is still the placeholder (YAML ignores it), so the
+        # fallback must apply there too; gunicorn would otherwise refuse to start.
+        for value in (self.PLACEHOLDER, f'"{self.PLACEHOLDER}"', f"'{self.PLACEHOLDER}'",
+                      f'{self.PLACEHOLDER}  # change me', f'"{self.PLACEHOLDER}" # change me'):
             for writable in (True, False):
                 with self.subTest(value=value, writable=writable):
                     effective = self.run_entry(f'flask:\n  SECRET_KEY: {value}\n', writable=writable)

@@ -344,6 +344,45 @@ def regressions(browser):
     assert 'name="revision"' not in bodies[0], bodies[0]
     assert 'name="revision"' in bodies[1] and 'rev-1' in bodies[1], bodies[1]
 
+    # Structural controls count as edits (a reload in flight must not restore the
+    # old state over them); filling the form from a config must not.
+    edits = page.evaluate('formState.uiEdits')
+    page.evaluate("addGlobalSkipVariable('probe_var', true)")
+    assert page.evaluate('formState.uiEdits') == edits + 1, 'adding a list entry is not counted as an edit'
+    page.evaluate("removeArrayItem(document.querySelector('#global_skip_variables_container .array-item button'))")
+    assert page.evaluate('formState.uiEdits') == edits + 2, 'removing a list entry is not counted as an edit'
+    page.evaluate('populateForm(formState.configData)')
+    assert page.evaluate('formState.uiEdits') == edits + 2, 'populating the form counted as an edit'
+
+    # A reload that is skipped because of newer edits must not hand the form
+    # the reloaded revision (it would pair it with settings that lack it).
+    def newer_revision(route):
+        body = route.fetch().json()
+        body['revision'] = 'newer-rev'
+        route.fulfill(json=body)
+    page.route('**/settings/load_ui/', newer_revision)
+    page.evaluate("formState.revision = 'mine'; loadConfig(formState.uiEdits - 1)")
+    page.wait_for_timeout(500)
+    assert page.evaluate('formState.revision') == 'mine', 'skipped reload replaced the revision'
+    page.evaluate('loadConfig(formState.uiEdits)')
+    page.wait_for_function("formState.revision === 'newer-rev'")
+    page.unroute('**/settings/load_ui/')
+
+    # Edits typed while a save is pending stay, and the form stays unsaved.
+    def save_with_concurrent_edit(route):
+        page.evaluate('formState.uiEdits++')
+        route.fulfill(json={'success': True, 'revision': 'saved-rev'})
+    page.route('**/settings/ui_save/', save_with_concurrent_edit)
+    page.evaluate('formState.dirty = false; saveSettings()')
+    page.wait_for_function("formState.revision === 'saved-rev'")
+    assert page.evaluate('formState.dirty') is True, 'edits made during the save were marked as saved'
+    page.route('**/settings/ui_save/', lambda route: route.fulfill(json={'success': True, 'revision': 'saved-rev-2'}))
+    page.evaluate('saveSettings()')
+    page.wait_for_function("formState.revision === 'saved-rev-2'")
+    assert page.evaluate('formState.dirty') is False, 'a clean save left the form dirty'
+    page.unroute('**/settings/ui_save/')
+    page.evaluate('formState.dirty = false')
+
     # A backup preview arriving after the user typed must not replace the text.
     page.click('#btn-raw-yaml')
     expect(page.locator('#settings-raw')).to_have_value(re.compile('servers:'))

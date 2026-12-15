@@ -55,9 +55,9 @@ install:
 	if [ ! -f $(basedir)/config/config.yml ]; then \
 		cp config/config.yml $(basedir)/config/config.yml; \
 	fi
-	if grep -Eq "^[[:space:]]+SECRET_KEY: [\"']?12345678901234567890[\"']?[[:space:]]*$$" $(basedir)/config/config.yml; then \
+	if grep -Eq "^[[:space:]]+SECRET_KEY: [\"']?12345678901234567890[\"']?([[:space:]]+#.*)?[[:space:]]*$$" $(basedir)/config/config.yml; then \
 		secret_key=$$(python3 -c 'import secrets; print(secrets.token_hex(16))'); \
-		sed -i -E "s|^([[:space:]]+SECRET_KEY:) [\"']?12345678901234567890[\"']?[[:space:]]*$$|\1 $${secret_key}|" $(basedir)/config/config.yml; \
+		sed -i -E "s|^([[:space:]]+SECRET_KEY:) [\"']?12345678901234567890[\"']?([[:space:]]+#.*)?[[:space:]]*$$|\1 $${secret_key}|" $(basedir)/config/config.yml; \
 	fi
 	if [ -f .env ] && [ ! -e $(basedir)/.env ]; then install -m 600 .env $(basedir)/.env; fi
 	chown -R proxyweb:$$(id -gn proxyweb) $(basedir)/config $(basedir)/data

@@ -147,6 +147,14 @@ Tagged releases live at <https://github.com/miklos-szel/proxyweb/releases>.
 - Settings: edits typed while a backup preview or the post-save reload is
   loading are kept; Test Connection finds the stored password of a renamed
   server; the page's revision always matches the text it shows.
+- Settings: adding or removing servers, DSNs, hide-table, skip-variable and
+  misc entries counts as an edit, and edits made while a save is pending stay
+  (the form stays unsaved). A reload that is skipped because of newer edits
+  no longer hands the form the reloaded revision, so a later save cannot pair
+  it with settings that lack that revision.
+- The entrypoint and `make install` also recognise the placeholder `SECRET_KEY`
+  when a comment follows it (`SECRET_KEY: 1234…  # change me`); before, the
+  container refused to start instead of using the random-key fallback.
 - Export CSV asks to finish a row edit first, which showed hidden columns.
 - `SELECT 'into outfile'` and similar literals no longer count as a write;
   a row write is no longer reported as a conflict when its values contain

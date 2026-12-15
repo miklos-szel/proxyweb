@@ -28,12 +28,12 @@ fi
 # placeholder line so a user accidentally typing 12345678901234567890 in an
 # unrelated field (e.g. a comment or port) does not get clobbered.
 # PROXYWEB_SECRET_KEY, when set, takes precedence over the file anyway.
-# The value may be quoted in YAML ("..." or '...').
-if [[ -w "$CONFIG" ]] && grep -Eq "^[[:space:]]+SECRET_KEY: [\"']?12345678901234567890[\"']?[[:space:]]*$" "$CONFIG"; then
+# The value may be quoted in YAML ("..." or '...') and followed by a comment.
+if [[ -w "$CONFIG" ]] && grep -Eq "^[[:space:]]+SECRET_KEY: [\"']?12345678901234567890[\"']?([[:space:]]+#.*)?[[:space:]]*$" "$CONFIG"; then
     secret_key=$(LC_ALL=C tr -dc 'a-zA-Z0-9' </dev/urandom | head -c 32 || true)
     # sed -i renames a temp file over config.yml, which fails on a single-file
     # bind mount: warn instead of aborting the start.
-    sed -i -E "s|^([[:space:]]+SECRET_KEY:) [\"']?12345678901234567890[\"']?[[:space:]]*$|\1 ${secret_key}|" "$CONFIG" \
+    sed -i -E "s|^([[:space:]]+SECRET_KEY:) [\"']?12345678901234567890[\"']?([[:space:]]+#.*)?[[:space:]]*$|\1 ${secret_key}|" "$CONFIG" \
         || echo "Could not replace the placeholder SECRET_KEY in ${CONFIG}; set PROXYWEB_SECRET_KEY instead." >&2
 fi
 
@@ -42,7 +42,7 @@ fi
 # explicitly), use a random key for this run; sessions then end on restart.
 placeholder=12345678901234567890
 if [[ "${PROXYWEB_SECRET_KEY:-}" == "$placeholder" ]] || { [[ -z "${PROXYWEB_SECRET_KEY:-}" ]] \
-        && grep -Eq "^[[:space:]]+SECRET_KEY: [\"']?${placeholder}[\"']?[[:space:]]*$" "$CONFIG"; }; then
+        && grep -Eq "^[[:space:]]+SECRET_KEY: [\"']?${placeholder}[\"']?([[:space:]]+#.*)?[[:space:]]*$" "$CONFIG"; }; then
     PROXYWEB_SECRET_KEY=$(LC_ALL=C tr -dc 'a-zA-Z0-9' </dev/urandom | head -c 48 || true)
     export PROXYWEB_SECRET_KEY
     echo "WARNING: the placeholder SECRET_KEY is still in effect; using a random key for this run." \
