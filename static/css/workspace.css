@@ -116,7 +116,9 @@ dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 1rem; }
     background: var(--surface) !important; color: var(--ink) !important;
 }
 [data-bs-theme=dark] :is(.summary-card-value,.sql-editor-toggle i,.login-header p,.login-footer,.form-floating label) { color: var(--ink) !important; }
-[data-bs-theme=dark] #proxywebtable thead th, [data-bs-theme=dark] .unified-config-table thead th {
+/* custom.css gives every .table header a light background; darken them all
+   (table view, config diff, query history, reports). */
+[data-bs-theme=dark] .table thead th, [data-bs-theme=dark] .unified-config-table thead th {
     background: #293d51 !important; color: var(--ink) !important;
 }
 [data-bs-theme=dark] .btn.btn-outline-danger { color: #ffaba9; }

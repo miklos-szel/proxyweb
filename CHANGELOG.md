@@ -75,6 +75,11 @@ Tagged releases live at <https://github.com/miklos-szel/proxyweb/releases>.
 - The navbar overflowed between 1200 and about 1470 pixels wide, clipping the
   db/table breadcrumb. It now stays on one line; the breadcrumb truncates
   with the full path in its tooltip, and hides below 1320 pixels.
+- In the dark theme, table headers on the query history, report and config
+  diff pages stayed light, leaving their column names unreadable.
+- The navbar breadcrumb showed the last table visited, possibly on another
+  server, on pages that are not table views; it now appears on table views
+  only.
 
 ## [2.6.0] — 2026-12-07
 

@@ -305,7 +305,10 @@
                     </button></form>
                 </li>
 
-                {% if session.get('database') and session.get('table') %}
+                {# Only on table views: elsewhere the session still holds the last
+                   table visited, possibly on another server. #}
+                {% if request.endpoint in ('render_show_table_content', 'render_change')
+                      and session.get('database') and session.get('table') %}
                 <li class="nav-item ms-3">
                     <nav aria-label="breadcrumb">
                         <span class="current-location" title="{{ session.get('database', '') }} / {{ session.get('table', '') }}">
