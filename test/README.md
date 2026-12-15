@@ -1,7 +1,12 @@
 # ProxyWeb Integration Tests
 
 This directory contains a Docker Compose stack and a Python integration test
-suite that exercise ProxyWeb against a real ProxySQL + MySQL backend.
+suite that exercise ProxyWeb against ProxySQL with MySQL and PostgreSQL backends and mock Okta.
+
+**Use a disposable checkout and an isolated Docker Compose project.** These tests
+change settings, history and database rows. The runner removes the project's
+existing containers and volumes at startup. Host ports bind to loopback.
+Never point the suite at a live instance.
 
 ## Stack layout
 
@@ -53,6 +58,30 @@ make test
 bash run_tests.sh
 ```
 
+## Browser and accessibility checks
+
+Run these commands from the **repository root** with Node, npm and an active Python virtual environment.
+Use the bundled fixture credentials. The browser test expects the default test server names and data.
+
+```bash
+export COMPOSE_PROJECT_NAME=proxyweb-tests
+npm ci --ignore-scripts
+python -m pip install playwright
+python -m playwright install --with-deps chromium firefox
+bash test/run_tests.sh --keep
+python test/browser.py
+docker compose -f test/docker-compose.yml down --volumes
+```
+
+If a check fails, collect the logs before running the final cleanup command.
+Set `CHROMIUM_PATH` to use a local Chromium executable.
+The suite runs at 390 and 1440 pixels in each browser. It checks keyboard
+cancellation and focus return, the formatted SQL review dialog, the typed
+server name for LOAD/SAVE on a production server (and its setting), Reset
+columns, masked settings, themes, mobile overflow and configuration
+comparisons. It also runs axe on six screens.
+Manual keyboard and screen reader checks are still useful.
+
 ## Makefile targets
 
 | Target          | Description                                              |
@@ -76,7 +105,7 @@ pip3 install -r requirements.txt
 python3 test_proxyweb.py
 ```
 
-Point the tests at a different ProxyWeb instance:
+To use a different isolated fixture instance, set the URL when starting the tests.
 
 ```bash
 PROXYWEB_URL=http://myhost:5000 python3 test_proxyweb.py
