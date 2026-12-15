@@ -4,3 +4,8 @@ venv/
 .venv
 config/config.yml.bak
 data/
+config/backups/
+node_modules/
+.env
+.env.*
+!.env.example

@@ -21,7 +21,7 @@ proxyweb-run: proxyweb-build
 	docker run -h proxyweb --name proxyweb -p 5000:5000 -d proxyweb/proxyweb:$(TAG)
 
 proxyweb-run-mappedconf:
-	docker run --mount type=bind,source="`pwd`/config/config.yml",target="/app/config.yml" -h proxyweb --name proxyweb --network="host" -d proxyweb/proxyweb:$(TAG)
+	docker run --mount type=bind,source="`pwd`/config",target="/app/config" -h proxyweb --name proxyweb --network="host" -d proxyweb/proxyweb:$(TAG)
 
 proxyweb-run-mapped: proxyweb-build
 	docker run --mount type=bind,source="`pwd`/",target="/app/" -h proxyweb --name proxyweb -p 5000:5000  -d proxyweb/proxyweb:$(TAG)
@@ -48,9 +48,10 @@ install:
 	id -u proxyweb >/dev/null 2>&1 || useradd -r -U -s /usr/sbin/nologin -d $(basedir) -M proxyweb
 	DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y python3-venv default-mysql-client
 	mkdir -p $(basedir)/config $(basedir)/data/history
-	cp app.py mdb.py oidc.py wsgi.py requirements.txt CHANGELOG.md $(basedir)/
+	install -m 644 app.py config_store.py security.py query_history.py mdb.py oidc.py wsgi.py requirements.txt CHANGELOG.md $(basedir)/
 	rm -rf $(basedir)/templates $(basedir)/static
 	cp -r templates static $(basedir)/
+	chmod -R a+rX $(basedir)/templates $(basedir)/static
 	if [ ! -f $(basedir)/config/config.yml ]; then \
 		cp config/config.yml $(basedir)/config/config.yml; \
 	fi
@@ -58,6 +59,7 @@ install:
 		secret_key=$$(python3 -c 'import secrets; print(secrets.token_hex(16))'); \
 		sed -i -E "s|^([[:space:]]+SECRET_KEY:) 12345678901234567890[[:space:]]*$$|\1 $${secret_key}|" $(basedir)/config/config.yml; \
 	fi
+	if [ -f .env ] && [ ! -e $(basedir)/.env ]; then install -m 600 .env $(basedir)/.env; fi
 	chown -R proxyweb:$$(id -gn proxyweb) $(basedir)/config $(basedir)/data
 	chmod 600 $(basedir)/config/config.yml
 	python3 -m venv $(basedir)

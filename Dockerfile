@@ -1,47 +1,21 @@
-FROM python:3.14-bookworm
+FROM python:3.14-slim-bookworm
 LABEL maintainer="contact@miklos-szel.com"
-
-# Set non-interactive frontend
-ENV DEBIAN_FRONTEND=noninteractive
-
-COPY ./requirements.txt /app/requirements.txt
-
 WORKDIR /app
-
-RUN pip3 install -r requirements.txt
-
-COPY . /app
-RUN cp /app/misc/entry.sh /app/
-RUN chmod 755 /app/entry.sh 
-
-
-#  Install MySQL-client
-RUN apt-get update -y && \
-    apt-get install -y \
-        wget \
-        ca-certificates \
-        debsums \
-        libncurses6 \
-        libatomic1 \
-        libaio1 \
-        libnuma1 \
-        gnupg \
-        lsb-release && \
-    wget https://dev.mysql.com/get/Downloads/MySQL-8.4/mysql-common_8.4.5-1debian12_amd64.deb && \
-    wget https://dev.mysql.com/get/Downloads/MySQL-8.4/mysql-community-client-plugins_8.4.5-1debian12_amd64.deb && \
-    wget https://dev.mysql.com/get/Downloads/MySQL-8.4/mysql-community-client-core_8.4.5-1debian12_amd64.deb && \
-    wget https://dev.mysql.com/get/Downloads/MySQL-8.4/mysql-community-client_8.4.5-1debian12_amd64.deb && \
-    wget https://dev.mysql.com/get/Downloads/MySQL-8.4/mysql-client_8.4.5-1debian12_amd64.deb && \
-    dpkg -i \
-        mysql-common_8.4.5-1debian12_amd64.deb \
-        mysql-community-client-core_8.4.5-1debian12_amd64.deb \
-        mysql-community-client-plugins_8.4.5-1debian12_amd64.deb \
-        mysql-community-client_8.4.5-1debian12_amd64.deb \
-        mysql-client_8.4.5-1debian12_amd64.deb && \
-    rm -f *.deb && \
-    apt-get clean && \
-    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb
-
-ENTRYPOINT [ "./entry.sh" ]
-CMD [ "app.py" ]
-
+# Debian's default-mysql-client (MariaDB client tools) is multi-arch; the code
+# only uses mysql/mysqldump options both clients support.
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+RUN apt-get update && apt-get install -y --no-install-recommends default-mysql-client \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --user-group --home-dir /app --shell /usr/sbin/nologin proxyweb \
+    && install -d -o proxyweb -g proxyweb -m 0700 /app/data /app/config
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+COPY --chmod=644 *.py CHANGELOG.md LICENSE ./
+COPY static/ static/
+COPY templates/ templates/
+RUN chmod -R a+rX templates static
+COPY --chmod=755 misc/entry.sh ./
+COPY --chown=proxyweb:proxyweb --chmod=600 config/config.yml config/
+USER proxyweb
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.getenv('WEBSERVER_PORT','5000') + '/login', timeout=3)"
+ENTRYPOINT ["./entry.sh"]
