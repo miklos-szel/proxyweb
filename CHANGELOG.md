@@ -8,6 +8,8 @@ Tagged releases live at <https://github.com/miklos-szel/proxyweb/releases>.
 
 ## [Unreleased]
 
+## [2.7.0] — 2026-12-15
+
 ### Security
 - Login is CSRF-protected and logout is POST-only. Password attempts are
   limited per client IP (`PROXYWEB_LOGIN_ATTEMPTS` per `PROXYWEB_LOGIN_WINDOW`,
@@ -554,7 +556,9 @@ Tagged releases live at <https://github.com/miklos-szel/proxyweb/releases>.
 
 See the git history for earlier milestones.
 
-[Unreleased]: https://github.com/miklos-szel/proxyweb/compare/v2.4.0...HEAD
+[Unreleased]: https://github.com/miklos-szel/proxyweb/compare/v2.7.0...HEAD
+[2.7.0]: https://github.com/miklos-szel/proxyweb/compare/v2.6.0...v2.7.0
+[2.6.0]: https://github.com/miklos-szel/proxyweb/compare/v2.2.1...v2.6.0
 [2.4.0]: https://github.com/miklos-szel/proxyweb/compare/v2.2.1...v2.4.0
 [2.2.1]: https://github.com/miklos-szel/proxyweb/compare/v2.1.5...v2.2.1
 [2.1.5]: https://github.com/miklos-szel/proxyweb/compare/v2.1.4...v2.1.5
