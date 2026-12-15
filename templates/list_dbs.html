@@ -300,7 +300,7 @@
                     <button class="nav-link" type="submit" title="Logout ({{ current_user_label }})">
                         <i class="fas fa-sign-out-alt" aria-hidden="true"></i><span class="visually-hidden">Logout</span>
                         {% if current_user_label %}
-                        <span class="d-none d-xl-inline ms-1 small text-muted">{{ current_user_label }}</span>
+                        <span class="nav-user-label d-none d-xl-inline ms-1 small text-muted">{{ current_user_label }}</span>
                         {% endif %}
                     </button></form>
                 </li>
@@ -308,7 +308,7 @@
                 {% if session.get('database') and session.get('table') %}
                 <li class="nav-item ms-3">
                     <nav aria-label="breadcrumb">
-                        <span class="current-location">
+                        <span class="current-location" title="{{ session.get('database', '') }} / {{ session.get('table', '') }}">
                             <i class="fas fa-map-marker-alt me-1"></i>
                             {{ session.get('database', '') }} / {{ session.get('table', '') }}
                         </span>

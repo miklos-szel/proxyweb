@@ -37,6 +37,23 @@ dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 1rem; }
 .btn.btn-danger { background: #a83424; border-color: #a83424; color: white; }
 #navbarNav .nav-link { white-space: nowrap; }
 .navbar .navbar-collapse { min-width: 0; }
+/* The expanded navbar (from 1200px) holds eleven items plus the db/table
+   breadcrumb: tighten spacing below 1600px and let only the breadcrumb
+   shrink, with an ellipsis and the full path in its tooltip. */
+#navbarNav .navbar-nav.ms-auto, #navbarNav .nav-item:has(.current-location),
+#navbarNav nav[aria-label=breadcrumb] { min-width: 0; flex-shrink: 1; }
+.current-location { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (min-width: 1200px) and (max-width: 1599.98px) {
+    .navbar-nav .nav-link { padding-left: .4rem; padding-right: .4rem; gap: .35rem; }
+    .navbar-nav .nav-icon { width: 18px; }
+    .navbar .nav-user-label { display: none !important; }
+}
+/* Too narrow for a useful breadcrumb; the page heading names the table. */
+@media (min-width: 1200px) and (max-width: 1319.98px) {
+    .navbar-nav .nav-link { padding-left: .25rem; padding-right: .25rem; gap: .25rem; }
+    .navbar-nav .nav-icon { width: 16px; }
+    #navbarNav .nav-item:has(.current-location) { display: none; }
+}
 #proxywebtable th[hidden], #proxywebtable td[hidden] { display: none !important; }
 @media (max-width: 1199px) {
     #navbarNav { max-height: 78vh; overflow-y: auto; }

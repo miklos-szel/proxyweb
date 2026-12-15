@@ -72,6 +72,9 @@ Tagged releases live at <https://github.com/miklos-szel/proxyweb/releases>.
 - Saving from the raw YAML editor stored the browser's CRLF line endings in
   `config.yml`; it is now written with LF.
 - The default-credentials hint on the login page has readable contrast.
+- The navbar overflowed between 1200 and about 1470 pixels wide, clipping the
+  db/table breadcrumb. It now stays on one line; the breadcrumb truncates
+  with the full path in its tooltip, and hides below 1320 pixels.
 
 ## [2.6.0] — 2026-12-07
 
