@@ -302,6 +302,14 @@ class TestCliConnectionSafety(unittest.TestCase):
         self.assertIn('PATH', env)
         self.assertFalse([k for k in env if k.startswith('PROXYWEB_')])
 
+    def test_version_probe_environment_is_minimal(self):
+        mdb._is_mariadb_client.cache_clear()
+        self.addCleanup(mdb._is_mariadb_client.cache_clear)
+        with patch.dict('os.environ', PROXYWEB_SECRET_KEY='signing-key'), patch.object(mdb.subprocess, 'run') as run:
+            run.return_value.stdout = b'mysql from MariaDB'
+            self.assertTrue(mdb._is_mariadb_client('mysql'))
+        self.assertNotIn('PROXYWEB_SECRET_KEY', run.call_args.kwargs['env'])
+
     def test_tls_options_reach_the_client(self):
         dsn = {'ssl_ca': '/ca.pem', 'ssl_verify_cert': True, 'ssl_verify_identity': True, 'tls_versions': ['TLSv1.3']}
         cmd = self._run(dsn)[0].call_args.args[0]
@@ -321,7 +329,7 @@ class TestCliConnectionSafety(unittest.TestCase):
         import config_store
         tls = {'ssl_ca': '/ca.pem', 'ssl_verify_cert': True, 'tls_versions': ['TLSv1.2', 'TLSv1.3']}
         cfg = {'auth': {}, 'flask': {}, 'servers': {'s': {'dsn': [
-            {'host': 'h', 'port': 1, 'user': 'u', 'passwd': 'p', **tls}]}}}
+            {'host': 'h', 'port': 1, 'user': 'u', 'passwd': 'p', **tls, 'ssl_key': None}]}}}
         form = {'server_count': '1', 'server_0_name': 's', 'server_0_dsn_count': '1', 'server_0_dsn_0_host': 'h',
                 'server_0_dsn_0_port': '1', 'server_0_dsn_0_user': 'u', 'server_0_dsn_0_tls': 'from-browser'}
         config_store.preserve_secrets(form, cfg)

@@ -2077,13 +2077,18 @@ class UnsupportedTlsOption(ValueError):
 
 
 def tls_options(dsn):
-    """The TLS options (mysql.connector names) of a DSN entry."""
-    return {k: v for k, v in dsn.items() if str(k).startswith(('ssl_', 'tls_'))}
+    """The TLS options (mysql.connector names) of a DSN entry. A null option
+    means the default; it is left out, as a settings save would write ''."""
+    return {k: v for k, v in dsn.items() if str(k).startswith(('ssl_', 'tls_')) and v is not None}
+
+
+def _cli_env():
+    return {name: os.environ[name] for name in _CLI_ENV if name in os.environ}
 
 
 @functools.lru_cache(maxsize=None)
 def _is_mariadb_client(binary):
-    result = subprocess.run([binary, '--version'], capture_output=True, timeout=10)
+    result = subprocess.run([binary, '--version'], capture_output=True, timeout=10, env=_cli_env())
     return b'mariadb' in result.stdout.lower()
 
 
@@ -2128,7 +2133,7 @@ def _run_mysql_cli(server, binary, args, input_sql=None, timeout=30):
     dsn = get_config()['servers'][server]['dsn'][0]
     cmd = [binary, '-h', str(dsn['host']), '-P', str(dsn['port']), '-u', str(dsn['user'])]
     cmd += _tls_cli_args(dsn, binary) + args
-    env = {name: os.environ[name] for name in _CLI_ENV if name in os.environ}
+    env = _cli_env()
     env['MYSQL_PWD'] = str(dsn['passwd'])
     if binary == 'mysqldump':
         with tempfile.TemporaryFile() as output:

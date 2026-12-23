@@ -1073,12 +1073,13 @@ def settings_test_connection():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({'success': False, 'error': 'Invalid request'}), 400
-    tls = {}
-    cfg = mdb.get_config(config, apply_env=False)
-    for dsn in config_store.dsn_list(cfg, data.get('server')):
+    dsns = config_store.dsn_list(mdb.get_config(config, apply_env=False), data.get('server'))
+    # The page tests the server's first DSN, and a save keeps that entry's TLS
+    # options even when the host, port or user changed.
+    tls = mdb.tls_options(dsns[0]) if dsns and isinstance(dsns[0], dict) else {}
+    for dsn in dsns:
         if isinstance(dsn, dict) and all(str(dsn.get(k, '')) == str(data.get(k, '')) for k in ('host', 'port', 'user')):
             data['passwd'] = data.get('passwd') or dsn.get('passwd', '')
-            tls = mdb.tls_options(dsn)
             break
     result = mdb.test_server_connection(data, tls)
     return jsonify(result)
