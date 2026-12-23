@@ -8,6 +8,7 @@ import os
 import time
 
 from flask import abort, g, request, session
+from flask.sessions import SecureCookieSessionInterface
 
 import mdb
 
@@ -132,6 +133,23 @@ def can_write(server):
     return session.get("role") == "admin" and not mdb.get_read_only(server)
 
 
+def hide_credentials(cfg):
+    """Whether the current user must not see ProxySQL credentials: every role
+    but admin, unless ``global.readonly_hide_credentials`` is turned off."""
+    return (session.get("role") != "admin"
+            and bool((cfg.get("global") or {}).get("readonly_hide_credentials", True)))
+
+
+class _SessionInterface(SecureCookieSessionInterface):
+    """Marks the session cookie Secure on HTTPS requests (``request.is_secure``
+    is true behind a TLS proxy only with PROXYWEB_TRUST_PROXY=1).
+    PROXYWEB_SECURE_COOKIE forces it on (1) or off (0)."""
+
+    def get_cookie_secure(self, app):
+        setting = os.getenv("PROXYWEB_SECURE_COOKIE")
+        return setting == "1" if setting in ("0", "1") else request.is_secure
+
+
 def install(app, cfg, dev_server=False):
     key = signing_key(cfg)
     if key == PLACEHOLDER_SECRET_KEY:
@@ -147,9 +165,9 @@ def install(app, cfg, dev_server=False):
                         "this process, so sessions end when it restarts.")
     app.config.update(SECRET_KEY=key,
                       SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
-                      SESSION_COOKIE_SECURE=os.getenv("PROXYWEB_SECURE_COOKIE") == "1",
                       PERMANENT_SESSION_LIFETIME=positive_int("SESSION_IDLE_SECONDS", 1800),
                       MAX_CONTENT_LENGTH=positive_int("REQUEST_BYTES", 2_097_152))
+    app.session_interface = _SessionInterface()
     app.after_request(headers_and_audit)
 
 

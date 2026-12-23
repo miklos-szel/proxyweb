@@ -19,6 +19,7 @@ OIDC Core 3.1.3.7. Single process + in-memory code store by design.
 """
 
 import base64
+import hashlib
 import json
 import os
 import secrets
@@ -78,6 +79,7 @@ def authorize():
     _codes[code] = {
         'claims': claims,
         'redirect_uri': redirect_uri,
+        'code_challenge': request.args.get('code_challenge', ''),
         'omit_groups_in_idtoken': request.args.get('mock_no_groups_in_idtoken') == '1',
     }
     sep = '&' if '?' in redirect_uri else '?'
@@ -95,6 +97,10 @@ def token():
         return jsonify({'error': 'invalid_grant'}), 400
     if request.form.get('redirect_uri') != entry['redirect_uri']:
         return jsonify({'error': 'invalid_grant', 'error_description': 'redirect_uri mismatch'}), 400
+
+    digest = hashlib.sha256(request.form.get('code_verifier', '').encode()).digest()
+    if base64.urlsafe_b64encode(digest).rstrip(b'=').decode() != entry['code_challenge']:
+        return jsonify({'error': 'invalid_grant', 'error_description': 'PKCE mismatch'}), 400
 
     claims = entry['claims']
     now = int(time.time())

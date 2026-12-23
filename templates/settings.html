@@ -437,6 +437,15 @@
 
                             <div class="form-group">
                                 <div class="checkbox-group">
+                                    <input type="hidden" name="global_readonly_hide_credentials_submitted" value="1" />
+                                    <input type="checkbox" id="global_readonly_hide_credentials" name="global_readonly_hide_credentials" checked />
+                                    <label for="global_readonly_hide_credentials">Hide Credentials from Read-Only Users</label>
+                                </div>
+                                <small style="color: var(--secondary-color); font-size: 0.85rem;">Mask ProxySQL passwords and credential variables for read-only users, and refuse their queries on the tables that hold them</small>
+                            </div>
+
+                            <div class="form-group">
+                                <div class="checkbox-group">
                                     <input type="checkbox" id="global_filter_tables" name="global_filter_tables" />
                                     <label for="global_filter_tables">Filter Tables in Navigation Dropdowns</label>
                                 </div>

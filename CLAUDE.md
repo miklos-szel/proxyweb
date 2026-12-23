@@ -76,6 +76,7 @@ global:
   read_only: false
   prod_warning: true
   prod_confirm_load_save: true   # typed server name before LOAD/SAVE on production servers
+  readonly_hide_credentials: true  # mask ProxySQL credentials for the readonly role
   hide_tables: [regex list]
   config_diff_skip_variable: [list]
 servers:
@@ -160,6 +161,10 @@ Client side: `base.html` exposes the token via `<meta name="csrf-token">` and a 
 - All SQL identifiers (database, table, column names) are backtick-quoted via `_quote_ident()`.
 - Column names supplied by API callers are validated against the live schema — `get_column_names()` (a `LIMIT 0` query read off `cursor.description`) — before use. This applies to every column that reaches the SQL in `update_row`, `delete_row` and `insert_row`: never validate a caller's columns against a list the same caller supplied.
 - String values use `replace("'", "''")` escaping inside single-quoted SQL literals.
+
+### Credentials and the read-only role
+
+`security.hide_credentials(cfg)` decides; every route that returns ProxySQL data must honour it. Table reads go through `mdb._table_source` (a masking subquery, so search and sort see the mask), the config diff through `mdb._mask_diff_row` (after diffing), and free-form SQL and reports are refused by `app._reads_credentials`. History entries are redacted by `query_history.redact_sql`.
 
 ### Debug Mode
 
@@ -299,3 +304,8 @@ Rules:
 | query history ignored `PROXYWEB_STATE_DIR` and was created with default permissions | `TestHistoryFollowsStateDir` (unit) |
 | the healthcheck port lived in a fixed `/tmp` file (symlink follow; an empty file broke the probe) | `TestEntrypoint.test_port_file_never_follows_a_planted_symlink`, `test_healthcheck_reads_the_recorded_port_and_survives_an_empty_file` (unit) |
 | layout/contrast problems only a person would notice (navbar overflow at laptop widths, unreadable dark headers, stale breadcrumb, off-centre login, floating version label) | `test/browser.py` page tour |
+| read-only users could read ProxySQL credentials through table views, search, SELECTs, reports and the config diff | `TestReadOnlyCredentialsHidden`, `TestFlaskRouteGuards.test_credential_queries_are_recognised` (unit) |
+| query history stored passwords in plain text and showed them to read-only users | `TestHistoryRedaction` (unit) |
+| `[']` (a SQLite bracket identifier) opened a string literal in the read-only gate and hid a second statement | `TestFlaskRouteGuards.test_bracket_identifiers_in_read_only_gate` (unit) |
+| the mysql CLI ignored the DSN's TLS options and inherited `PROXYWEB_*` secrets; a structured settings save dropped the TLS options | `TestCliConnectionSafety` (unit) |
+| the session cookie lacked Secure behind a trusted TLS proxy | `TestFlaskRouteGuards.test_session_cookie_is_secure_on_https` (unit) |

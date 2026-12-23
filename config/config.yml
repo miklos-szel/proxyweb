@@ -5,6 +5,7 @@ global:
   filter_tables: false
   # Production servers ask for the typed server name before LOAD/SAVE.
   prod_confirm_load_save: true
+  readonly_hide_credentials: true
   hide_tables:
   - mysql_collations
   config_diff_skip_variable:

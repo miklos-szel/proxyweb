@@ -279,6 +279,66 @@ class TestMysqlCliMissingBinary(unittest.TestCase):
         self.assertIn("mysqldump client binary not found", str(ctx.exception))
 
 
+class TestCliConnectionSafety(unittest.TestCase):
+    """The mysql client got ProxyWeb's whole environment (signing key, Okta
+    secret) and none of the DSN's TLS options, so writes could travel
+    unprotected although reads verified the server."""
+
+    def _run(self, dsn, mariadb=True):
+        import subprocess
+        dsn = {'host': 'h', 'port': 6032, 'user': 'u', 'passwd': 'p', **dsn}
+        done = subprocess.CompletedProcess([], 0, stdout=b'', stderr=b'')
+        with patch.object(mdb, 'get_config', return_value={'servers': {'s': {'dsn': [dsn]}}}), \
+             patch.object(mdb, '_is_mariadb_client', return_value=mariadb), \
+             patch.dict('os.environ', PROXYWEB_SECRET_KEY='signing-key'), \
+             patch.object(mdb.subprocess, 'run', return_value=done) as run:
+            error = mdb.execute_change({}, 's', 'SELECT 1')
+        return run, error
+
+    def test_environment_is_minimal(self):
+        run, _ = self._run({})
+        env = run.call_args.kwargs['env']
+        self.assertEqual(env['MYSQL_PWD'], 'p')
+        self.assertIn('PATH', env)
+        self.assertFalse([k for k in env if k.startswith('PROXYWEB_')])
+
+    def test_tls_options_reach_the_client(self):
+        dsn = {'ssl_ca': '/ca.pem', 'ssl_verify_cert': True, 'ssl_verify_identity': True, 'tls_versions': ['TLSv1.3']}
+        cmd = self._run(dsn)[0].call_args.args[0]
+        for arg in ('--ssl-ca=/ca.pem', '--ssl-verify-server-cert', '--tls-version=TLSv1.3'):
+            self.assertIn(arg, cmd)
+        self.assertIn('--ssl-mode=VERIFY_IDENTITY', self._run(dsn, mariadb=False)[0].call_args.args[0])
+        self.assertIn('--skip-ssl', self._run({'ssl_disabled': True})[0].call_args.args[0])
+        self.assertFalse([a for a in self._run({})[0].call_args.args[0] if 'ssl' in a])
+
+    def test_an_option_the_client_lacks_stops_the_write(self):
+        run, error = self._run({'tls_ciphersuites': ['TLS_AES_256_GCM_SHA384']})
+        run.assert_not_called()
+        self.assertIn('tls_ciphersuites', error)
+
+    def test_structured_save_keeps_tls_options(self):
+        """The settings editor has no TLS fields; saving dropped the options."""
+        import config_store
+        tls = {'ssl_ca': '/ca.pem', 'ssl_verify_cert': True, 'tls_versions': ['TLSv1.2', 'TLSv1.3']}
+        cfg = {'auth': {}, 'flask': {}, 'servers': {'s': {'dsn': [
+            {'host': 'h', 'port': 1, 'user': 'u', 'passwd': 'p', **tls}]}}}
+        form = {'server_count': '1', 'server_0_name': 's', 'server_0_dsn_count': '1', 'server_0_dsn_0_host': 'h',
+                'server_0_dsn_0_port': '1', 'server_0_dsn_0_user': 'u', 'server_0_dsn_0_tls': 'from-browser'}
+        config_store.preserve_secrets(form, cfg)
+        saved = yaml.safe_load(mdb.form_data_to_yaml(form))
+        self.assertEqual(saved['servers']['s']['dsn'][0], {'host': 'h', 'port': 1, 'user': 'u', 'passwd': 'p', **tls})
+
+
+class TestReadonlyHideCredentialsSetting(unittest.TestCase):
+    def test_only_an_explicit_uncheck_turns_it_off(self):
+        """A form without the marker (an older client) must not disable it."""
+        saved = lambda form: yaml.safe_load(mdb.form_data_to_yaml(form))['global'].get('readonly_hide_credentials')
+        marker = {'global_readonly_hide_credentials_submitted': '1'}
+        self.assertIsNone(saved({}))
+        self.assertIs(saved(marker), False)
+        self.assertIs(saved({**marker, 'global_readonly_hide_credentials': 'on'}), True)
+
+
 class TestExecuteChangeCliOptions(unittest.TestCase):
     """execute_change must run the mysql client with --binary-mode, which turns
     off client commands such as ``\\!`` (shell) in the submitted SQL."""

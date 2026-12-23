@@ -253,6 +253,14 @@ def _split_sql_statements(sql):
         if c in ("'", '"', '`'):
             quote = c
             buf.append(c)
+        elif c == '[':
+            # SQLite also quotes identifiers as [name], without any escape: a
+            # quote character inside must not open a string literal.
+            end = sql.find(']', i + 1)
+            end = end + 1 if end != -1 else n
+            buf.append(sql[i:end])
+            i = end
+            continue
         elif c == '/' and i + 1 < n and sql[i + 1] == '*':
             end = sql.find('*/', i + 2)
             i = (end + 2) if end != -1 else n
@@ -309,7 +317,29 @@ def _is_read_only_sql(sql):
 # delimiter only; ProxySQL's admin interface is SQLite) and comments, for
 # scanning SQL keywords outside them.
 _SQL_QUOTED_OR_COMMENT = re.compile(
-    r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|`(?:[^`]|``)*`|--[^\n]*|#[^\n]*|/\*.*?\*/", re.S)
+    r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|`(?:[^`]|``)*`|\[[^\]]*\]|--[^\n]*|#[^\n]*|/\*.*?\*/", re.S)
+
+
+# Tables and variables holding credentials. Only for free-form SQL, where an
+# alias or expression (SELECT hex(password) AS x) defeats masking by column.
+# Matched on the raw text, literals included: SQLite also accepts 'name' as an
+# identifier, and an identifier cannot be assembled from parts.
+_CREDENTIAL_SOURCE = re.compile(
+    r'\b(runtime_)?((mysql|pgsql|clickhouse)_users|global_variables)\b|@@|\bsqlite_dbpage\b', re.I)
+
+
+def _reads_credentials(sql):
+    """True when free-form ``sql`` could return ProxySQL credentials."""
+    return bool(_CREDENTIAL_SOURCE.search(sql)
+                or any(re.match(r'\s*SELECT\s+CONFIG\b', s, re.I) for s in _split_sql_statements(sql)))
+
+
+def _hide_credentials():
+    return security.hide_credentials(_get_request_config())
+
+
+def _table_metadata(server, database, table):
+    return mdb.get_table_metadata(g.db, server, database, table, hide_credentials=_hide_credentials())
 
 
 def login_required(f):
@@ -401,7 +431,8 @@ def _prime_session(server, database=None, table=None, refresh_dblist=False):
     g.nav_dblist = server_dbs
     g.nav_protocols = protocols
     g.nav_misc = cfg.get('misc') or {}
-    g.nav_history = [e['sql'] for e in history_store.load_query_history(server, limit=10)]
+    g.nav_history = [e['sql'] for e in history_store.load_query_history(
+        server, limit=10, redacted_only=_hide_credentials())]
 
     # Drop any legacy bulky keys from older cookies to keep cookie size small.
     for stale_key in ('dblist', 'misc', 'history', 'servers', 'quick_query_protocols', 'sql'):
@@ -577,9 +608,10 @@ def okta_login():
     nonce = secrets.token_urlsafe(32)
     session['oidc_state'] = state
     session['oidc_nonce'] = nonce
+    session['oidc_verifier'] = verifier = secrets.token_urlsafe(48)
     return redirect(oidc.build_authorize_url(
         meta, okta_cfg['client_id'], redirect_uri, state, nonce,
-        okta_cfg['scopes']))
+        okta_cfg['scopes'], verifier))
 
 
 @app.route('/login/okta/callback')
@@ -611,6 +643,7 @@ def okta_callback():
     state = request.args.get('state') or ''
     expected_state = session.pop('oidc_state', None)
     nonce = session.pop('oidc_nonce', None)
+    verifier = session.pop('oidc_verifier', None) or ''
     if not expected_state or not hmac.compare_digest(str(expected_state).encode('utf-8'), str(state).encode('utf-8')):
         logging.warning("Okta callback: state missing or mismatched")
         return redirect(url_for('login', sso_error='state'))
@@ -620,7 +653,8 @@ def okta_callback():
         meta = oidc.get_provider_metadata(okta_cfg['issuer'])
         redirect_uri = _okta_redirect_uri()
         tokens = oidc.exchange_code(meta, okta_cfg['client_id'],
-                                    okta_cfg['client_secret'], code, redirect_uri)
+                                    okta_cfg['client_secret'], code, redirect_uri,
+                                    verifier)
         claims = oidc.decode_id_token_claims(tokens.get('id_token', ''))
         oidc.validate_claims(claims, okta_cfg['issuer'],
                              okta_cfg['client_id'], nonce)
@@ -696,7 +730,7 @@ def render_show_table_content(server, database="main", table="global_variables")
     """
     _require_known_server(server)
     _prime_session(server, database=database, table=table)
-    content = mdb.get_table_metadata(g.db, server, database, table)
+    content = _table_metadata(server, database, table)
     return render_template("show_table_info.html", content=content)
 
 @app.post('/api/sql_preview')
@@ -744,10 +778,12 @@ def render_change(server, database, table):
             error = "Read-only user cannot execute non-SELECT statements"
         elif not security.can_write(server):
             error = "Server is read-only; only SELECT statements are allowed"
-        if error:
-            content = mdb.get_table_metadata(g.db, server, database, table)
-            return render_template("show_table_info.html", content=content, error=error,
-                                   message="", submitted_sql=submitted_sql)
+    elif _hide_credentials() and _reads_credentials(submitted_sql):
+        error = mdb.CREDENTIAL_QUERY_REFUSED
+    if error:
+        content = _table_metadata(server, database, table)
+        return render_template("show_table_info.html", content=content, error=error,
+                               message="", submitted_sql=submitted_sql)
     is_query_result = False
     if select:
         try:
@@ -759,12 +795,12 @@ def render_change(server, database, table):
             # database's message in the editor instead of the 500 page. Only
             # mysql.connector errors reach here (wrapped by execute_adhoc_query),
             # and those describe the statement, not the connection DSN.
-            content = mdb.get_table_metadata(g.db, server, database, table)
+            content = _table_metadata(server, database, table)
             return render_template("show_table_info.html", content=content,
                                    error=str(e), message="", submitted_sql=submitted_sql)
     else:
         ret = mdb.execute_change(g.db, server, submitted_sql)
-        content = mdb.get_table_metadata(g.db, server, database, table)
+        content = _table_metadata(server, database, table)
 
     # execute_change returns an empty string on success and the client's error
     # output otherwise. Do not look for the substring "ERROR": two of its
@@ -777,7 +813,7 @@ def render_change(server, database, table):
         elapsed = (time.monotonic() - started) * 1000
         count = f"{len(content['rows'])} rows returned · " if select else ""
         message = f"{count}{elapsed:.0f} ms"
-    normalized_sql = submitted_sql.replace("\r\n", "\n").strip()
+    normalized_sql = history_store.redact_sql(submitted_sql.replace("\r\n", "\n").strip())
     if normalized_sql and normalized_sql not in g.nav_history and not error:
         g.nav_history.append(normalized_sql)
         g.nav_history = g.nav_history[-10:]
@@ -800,7 +836,9 @@ def render_change(server, database, table):
 def adhoc_report(server):
     _require_known_server(server)
     _prime_session(server)
-    adhoc_results = mdb.execute_adhoc_report(g.db, server, _is_read_only_sql)
+    adhoc_results = mdb.execute_adhoc_report(
+        g.db, server, _is_read_only_sql,
+        _reads_credentials if _hide_credentials() else lambda sql: False)
     return render_template("show_adhoc_report.html", adhoc_results=adhoc_results)
 
 
@@ -1035,13 +1073,14 @@ def settings_test_connection():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({'success': False, 'error': 'Invalid request'}), 400
-    if not data.get('passwd'):
-        cfg = mdb.get_config(config, apply_env=False)
-        for dsn in config_store.dsn_list(cfg, data.get('server')):
-            if isinstance(dsn, dict) and all(str(dsn.get(k, '')) == str(data.get(k, '')) for k in ('host', 'port', 'user')):
-                data['passwd'] = dsn.get('passwd', '')
-                break
-    result = mdb.test_server_connection(data)
+    tls = {}
+    cfg = mdb.get_config(config, apply_env=False)
+    for dsn in config_store.dsn_list(cfg, data.get('server')):
+        if isinstance(dsn, dict) and all(str(dsn.get(k, '')) == str(data.get(k, '')) for k in ('host', 'port', 'user')):
+            data['passwd'] = data.get('passwd') or dsn.get('passwd', '')
+            tls = mdb.tls_options(dsn)
+            break
+    result = mdb.test_server_connection(data, tls)
     return jsonify(result)
 
 
@@ -1079,7 +1118,7 @@ def get_config_diff(server):
     _require_known_server(server)
     try:
         version = config_store.revision(Path(config).read_text(), app.secret_key)
-        diff_data = mdb.get_config_diff(server)
+        diff_data = mdb.get_config_diff(server, hide_credentials=_hide_credentials())
         # Lets the skip-variable editor send If-Match on its config write.
         diff_data['revision'] = version
         return jsonify({'success': True, 'diff': diff_data})
@@ -1382,6 +1421,7 @@ def api_table_data():
             start=start, length=length,
             search_value=search_value,
             order_column=order_col, order_dir=order_dir,
+            hide_credentials=_hide_credentials(),
         )
         result['draw'] = draw
         return jsonify(result)
@@ -1458,7 +1498,7 @@ def query_history(server):
     """
     _require_known_server(server)
     _prime_session(server)
-    history = history_store.load_query_history(server)
+    history = history_store.load_query_history(server, redacted_only=_hide_credentials())
     history.reverse()
     return render_template("query_history.html", server=server, history=history)
 
