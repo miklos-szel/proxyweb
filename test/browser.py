@@ -224,7 +224,7 @@ def regressions(browser):
 
     # Editor scripts must not block the first paint.
     for src in ('codemirror/lib/codemirror.js', 'codemirror/mode/sql/sql.js', 'sql-formatter/dist/sql-formatter.min.js'):
-        assert page.locator(f'script[src$="{src}"][defer]').count() == 1, f'{src} is not deferred'
+        assert page.locator(f'script[src*="{src}?v="][defer]').count() == 1, f'{src} is not deferred'
 
     # SQL splitting follows SQLite (ProxySQL admin) rules; LOAD/SAVE is found
     # after comments; review text keeps ';' inside values.
@@ -402,7 +402,7 @@ def regressions(browser):
 
     # Clear works even when CodeMirror fails to load.
     ctx, page = signed_in(browser)
-    page.route('**/codemirror/lib/codemirror.js', lambda route: route.abort())
+    page.route('**/codemirror/lib/codemirror.js*', lambda route: route.abort())
     page.goto(URL + '/proxysql_mysql/main/mysql_servers/')
     page.click('#sqlEditorToggle') if not page.locator('#sqlEditorCollapse.show').count() else None
     page.fill('#sql', 'SELECT 1')

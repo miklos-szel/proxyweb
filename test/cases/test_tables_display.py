@@ -590,7 +590,7 @@ class TestCancelEditApostrophe(unittest.TestCase):
         s = ProxyWebSession()
         s.login()
         html = s.get(f"/{SERVER}/{DATABASE}/mysql_servers/").text
-        self.assertIn('src="/static/js/table.js"', html)
+        self.assertIn('src="/static/js/table.js?v=', html)
         html += s.get("/static/js/table.js").text
         self.assertNotIn("data-original-values='${", html)
         self.assertIn("JSON.parse(row.dataset.originalValues", html)

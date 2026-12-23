@@ -1,14 +1,14 @@
 {% extends 'list_dbs.html' %}
 
 {% block head %}
-<link rel="stylesheet" href="/static/vendor/codemirror/lib/codemirror.css">
-<link rel="stylesheet" href="/static/vendor/codemirror/theme/material-darker.css">
+<link rel="stylesheet" href="{{ asset('vendor/codemirror/lib/codemirror.css') }}">
+<link rel="stylesheet" href="{{ asset('vendor/codemirror/theme/material-darker.css') }}">
 {# Deferred (in order, before editor.js) so ~780 KB of editor code does not block the first paint. #}
-<script defer src="/static/vendor/codemirror/lib/codemirror.js"></script>
-<script defer src="/static/vendor/codemirror/mode/sql/sql.js"></script>
-<script defer src="/static/vendor/sql-formatter/dist/sql-formatter.min.js"></script>
-<script defer src="/static/js/editor.js"></script>
-<script defer src="/static/js/columns.js"></script>
+<script defer src="{{ asset('vendor/codemirror/lib/codemirror.js') }}"></script>
+<script defer src="{{ asset('vendor/codemirror/mode/sql/sql.js') }}"></script>
+<script defer src="{{ asset('vendor/sql-formatter/dist/sql-formatter.min.js') }}"></script>
+<script defer src="{{ asset('js/editor.js') }}"></script>
+<script defer src="{{ asset('js/columns.js') }}"></script>
 {% endblock %}
 
 {% block show_table_info %}

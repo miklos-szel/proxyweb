@@ -31,6 +31,7 @@ import oidc
 import security
 import config_store
 import query_history as history_store
+import static_files
 from pathlib import Path
 import time
 
@@ -187,6 +188,7 @@ for key in flask_custom_config['flask']:
 # Cookie/session policy and SECRET_KEY as str (YAML parses an all-digit key as
 # int; Flask requires str/bytes).
 security.install(app, flask_custom_config, dev_server=__name__ == '__main__')
+static_files.install(app)
 
 
 def _okta_redirect_uri():

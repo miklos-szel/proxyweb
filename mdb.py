@@ -41,7 +41,9 @@ logging.basicConfig(level=_LOG_LEVEL, format='%(asctime)s - %(levelname)s - %(me
 QUERY_TIMEOUT = int(os.getenv('PROXYWEB_QUERY_SECONDS', '30'))
 MAX_ROWS = int(os.getenv('PROXYWEB_RESULT_ROWS', '5000'))
 MAX_EXPORT = int(os.getenv('PROXYWEB_EXPORT_BYTES', '16777216'))
-if min(QUERY_TIMEOUT, MAX_ROWS, MAX_EXPORT) < 1:
+# Rows per table and layer the config diff will compare.
+MAX_DIFF_ROWS = int(os.getenv('PROXYWEB_DIFF_ROWS', '50000'))
+if min(QUERY_TIMEOUT, MAX_ROWS, MAX_EXPORT, MAX_DIFF_ROWS) < 1:
     raise ValueError('Query timeout, row and export limits must be positive')
 # Rows per server-side DataTables page; base.html clamps its page sizes to it.
 MAX_PAGE_ROWS = min(MAX_ROWS, 1000)
@@ -245,6 +247,9 @@ _config_cache_lock = threading.Lock()
 _nav_cache = {}
 _nav_cache_lock = threading.Lock()
 NAV_CACHE_TTL = 60
+# Column names per (server, database, table), for reading pages only: row writes
+# always check the live schema. Same lifetime and lock as the nav cache.
+_column_cache = {}
 
 
 def invalidate_config_cache(config=None):
@@ -257,6 +262,7 @@ def invalidate_config_cache(config=None):
             _config_cache.pop(config, None)
     with _nav_cache_lock:
         _nav_cache.clear()
+        _column_cache.clear()
 
 
 def get_cached_nav_data(db, server, refresh=False):
@@ -1496,7 +1502,12 @@ def _query_config_layer(query_db, server, query):
     try:
         cur = query_db['cnf']['servers'][server]['cur']
         cur.execute(query)
-        rows = cur.fetchall()
+        rows = cur.fetchmany(MAX_DIFF_ROWS + 1)
+        if len(rows) > MAX_DIFF_ROWS:
+            # The rest of the result is still on the wire: start afresh.
+            db_connect(query_db, server=server, dictionary=False, force_reconnect=True)
+            return {'row_count': 0, 'data': [], 'column_order': [],
+                    'error': f'more than {MAX_DIFF_ROWS} rows'}
 
         if rows:
             column_names = [desc[0] for desc in cur.description]
@@ -1640,6 +1651,7 @@ def get_config_diff(server=None, hide_credentials=False):
                     'has_differences': False,
                     'comparison_unavailable': False,
                     'failed_layers': [],
+                    'too_large': False,
                 }
             }
 
@@ -1671,6 +1683,10 @@ def get_config_diff(server=None, hide_credentials=False):
                 # table instead so the UI can say the comparison is unavailable.
                 table_diff['stats']['comparison_unavailable'] = True
                 table_diff['stats']['failed_layers'] = failed_layers
+                table_diff['stats']['too_large'] = any(
+                    layer.get('error', '').startswith('more than') for layer in table_diff['databases'].values())
+                for layer in table_diff['databases'].values():
+                    layer['data'] = []
                 table_diff['differences'] = {
                     'disk_vs_memory': {'only_in_disk': [], 'only_in_memory': []},
                     'memory_vs_runtime': {'only_in_memory': [], 'only_in_runtime': []},
@@ -1691,6 +1707,11 @@ def get_config_diff(server=None, hide_credentials=False):
 
             if has_diffs:
                 diff_result['summary']['tables_with_differences'] += 1
+            else:
+                # The page shows nothing for a table that is in sync, so only
+                # its row counts are sent.
+                for layer in table_diff['databases'].values():
+                    layer['data'] = []
 
             diff_result['summary']['total_tables'] += 1
             diff_result['tables'].append(table_diff)
@@ -1740,6 +1761,24 @@ def get_column_names(db, server, database, table):
         raise ValueError(e)
 
 
+def _remember_column_names(server, database, table, names):
+    with _nav_cache_lock:
+        _column_cache[(server, database, table)] = (time.monotonic(), names)
+
+
+def _cached_column_names(cur, server, database, table):
+    """Column names for reading a table, at most NAV_CACHE_TTL seconds old."""
+    with _nav_cache_lock:
+        cached = _column_cache.get((server, database, table))
+    if cached and time.monotonic() - cached[0] < NAV_CACHE_TTL:
+        return cached[1]
+    cur.execute(f"SELECT * FROM {_quote_ident(database)}.{_quote_ident(table)} LIMIT 0")
+    names = [i[0] for i in cur.description or []]
+    cur.fetchall()  # consume the empty result set before the next query
+    _remember_column_names(server, database, table, names)
+    return names
+
+
 def get_table_metadata(db, server, database, table, server_side_threshold=1000,
                        hide_credentials=False):
     """Return column names, row count, and misc config.
@@ -1754,19 +1793,28 @@ def get_table_metadata(db, server, database, table, server_side_threshold=1000,
         cur = db['cnf']['servers'][server]['cur']
         try:
             qualified = f"{_quote_ident(database)}.{_quote_ident(table)}"
-            cur.execute(f"SELECT COUNT(*) FROM {qualified}")
-            row_count = int(cur.fetchone()[0])
+            # ProxySQL rebuilds a stats_* table for every statement that names
+            # it, so a small table is counted and read in one statement. No row
+            # comes back when the table is empty or large.
+            limit = min(server_side_threshold, MAX_ROWS + 1)
+            source = qualified
+            if hide_credentials:
+                source = _table_source(
+                    qualified, _cached_column_names(cur, server, database, table), True)
+            cur.execute(f"SELECT *, (SELECT COUNT(*) FROM {qualified}) FROM {source} "
+                        f"WHERE (SELECT COUNT(*) FROM {qualified}) < {limit} ORDER BY 1")
+            counted = cur.fetchall()
+            column_names = [i[0] for i in cur.description][:-1]
+            _remember_column_names(server, database, table, column_names)
+            if counted:
+                row_count = int(counted[0][-1])
+            else:
+                cur.execute(f"SELECT COUNT(*) FROM {qualified}")
+                row_count = int(cur.fetchone()[0])
 
-            if row_count < server_side_threshold and row_count <= MAX_ROWS:
-                # Small table – fetch all rows inline (client-side mode)
-                source = qualified
-                if hide_credentials:
-                    cur.execute(f"SELECT * FROM {qualified} LIMIT 0")
-                    source = _table_source(qualified, [i[0] for i in cur.description], True)
-                    cur.fetchall()
-                cur.execute(f"SELECT * FROM {source} ORDER BY 1")
-                rows = cur.fetchall()
-                column_names = [i[0] for i in cur.description]
+            if row_count < limit:
+                # Small table – all rows inline (client-side mode)
+                rows = [row[:-1] for row in counted]
                 content = {
                     'rows': rows,
                     'column_names': column_names,
@@ -1777,9 +1825,6 @@ def get_table_metadata(db, server, database, table, server_side_threshold=1000,
                 return content
             else:
                 # Large table – metadata only, rows via ajax
-                cur.execute(f"SELECT * FROM {qualified} LIMIT 0")
-                column_names = [i[0] for i in cur.description]
-                cur.fetchall()
                 return {
                     'rows': [],
                     'column_names': column_names,
@@ -1810,10 +1855,7 @@ def get_table_content_paginated(db, server, database, table,
         db_connect(db, server=server, dictionary=False)
         cur = db['cnf']['servers'][server]['cur']
         try:
-            # Get column names
-            cur.execute(f"SELECT * FROM {_quote_ident(database)}.{_quote_ident(table)} LIMIT 0")
-            column_names = [i[0] for i in cur.description or []]
-            cur.fetchall()  # consume empty result set before next query
+            column_names = _cached_column_names(cur, server, database, table)
 
             if not column_names:
                 return {
@@ -1829,10 +1871,6 @@ def get_table_content_paginated(db, server, database, table,
 
             qualified_table = _table_source(
                 f"{_quote_ident(database)}.{_quote_ident(table)}", column_names, hide_credentials)
-
-            # Total count (unfiltered)
-            cur.execute(f"SELECT COUNT(*) FROM {qualified_table}")
-            records_total = cur.fetchone()[0]
 
             # Build WHERE clause for search
             where_clause = ""
@@ -1855,19 +1893,20 @@ def get_table_content_paginated(db, server, database, table,
                     )
                 where_clause = "WHERE " + " OR ".join(conditions)
 
-            # Filtered count
-            if where_clause:
-                cur.execute(f"SELECT COUNT(*) FROM {qualified_table} {where_clause}")
-                records_filtered = cur.fetchone()[0]
-            else:
-                records_filtered = records_total
-
-            # Fetch page
-            sql = (f"SELECT * FROM {qualified_table} {where_clause} "
-                   f"ORDER BY {order_col_name} {order_dir} "
-                   f"LIMIT {length} OFFSET {start}")
-            cur.execute(sql)
-            rows = cur.fetchall()
+            # The page and both counts in one statement: ProxySQL rebuilds a
+            # stats_* table for every statement that names it, which is slow for
+            # a large digest table and could make the counts disagree.
+            total = f"(SELECT COUNT(*) FROM {qualified_table})"
+            filtered = f"(SELECT COUNT(*) FROM {qualified_table} {where_clause})" if where_clause else total
+            cur.execute(f"SELECT *, {total}, {filtered} FROM {qualified_table} {where_clause} "
+                        f"ORDER BY {order_col_name} {order_dir} "
+                        f"LIMIT {length} OFFSET {start}")
+            counted = cur.fetchall()
+            if not counted:  # no match, or a page past the end
+                cur.execute(f"SELECT {total}, {filtered}")
+                counted_only = cur.fetchone()
+            records_total, records_filtered = counted[0][-2:] if counted else counted_only
+            rows = [row[:-2] for row in counted]
 
             # Process timestamps
             content = {'rows': rows, 'column_names': column_names}
@@ -1885,6 +1924,8 @@ def get_table_content_paginated(db, server, database, table,
         finally:
             cur.close()
     except (mysql.connector.Error, mysql.connector.Warning) as e:
+        with _nav_cache_lock:
+            _column_cache.pop((server, database, table), None)
         _safe_close_conn(db, server)
         raise ValueError(e)
 

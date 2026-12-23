@@ -48,7 +48,7 @@ install:
 	id -u proxyweb >/dev/null 2>&1 || useradd -r -U -s /usr/sbin/nologin -d $(basedir) -M proxyweb
 	DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y python3-venv default-mysql-client
 	mkdir -p $(basedir)/config $(basedir)/data/history
-	install -m 644 app.py config_store.py security.py query_history.py mdb.py oidc.py wsgi.py requirements.txt CHANGELOG.md $(basedir)/
+	install -m 644 app.py config_store.py security.py query_history.py static_files.py mdb.py oidc.py wsgi.py requirements.txt CHANGELOG.md $(basedir)/
 	rm -rf $(basedir)/templates $(basedir)/static
 	cp -r templates static $(basedir)/
 	chmod -R a+rX $(basedir)/templates $(basedir)/static

@@ -108,6 +108,34 @@ class TestHistoryRedaction(unittest.TestCase):
             self.assertEqual(len(query_history.load_query_history("s")), 2)
 
 
+class TestHistoryBoundsAndCache(unittest.TestCase):
+    """Every page parsed the whole history file, whose size had no limit."""
+
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(query_history, "HISTORY_DIR", directory))
+
+    def test_file_size_is_bounded_and_the_newest_entry_kept(self):
+        with patch.object(query_history, "HISTORY_MAX_BYTES", 1000):
+            for i in range(10):
+                query_history.append_query_history("s", f"SELECT {i} -- " + "x" * 300)
+            kept = [e["sql"].split()[1] for e in query_history.load_query_history("s")]
+            self.assertEqual(kept, ["8", "9"])
+            query_history.append_query_history("s", "SELECT 'big' -- " + "x" * 5000)
+            self.assertEqual(len(query_history.load_query_history("s")), 1)
+
+    def test_unchanged_file_is_parsed_once_and_changes_are_seen(self):
+        query_history.append_query_history("s", "SELECT 1")
+        with patch.object(query_history.json, "load", wraps=json.load) as load:
+            for _ in range(3):
+                query_history.load_query_history("s").reverse()
+            self.assertEqual(load.call_count, 1)
+        query_history.append_query_history("s", "SELECT 2")
+        self.assertEqual([e["sql"] for e in query_history.load_query_history("s")], ["SELECT 1", "SELECT 2"])
+        query_history.clear_query_history("s")
+        self.assertEqual(query_history.load_query_history("s"), [])
+
+
 class TestHistoryFollowsStateDir(unittest.TestCase):
     """Query history lived under ``data/history`` next to the code whatever
     PROXYWEB_STATE_DIR said, so a relocated state directory (or a read-only

@@ -181,6 +181,7 @@ When running in Docker, place variables in a `.env` file mounted at `/app/.env` 
 | `PROXYWEB_REQUEST_BYTES` | 2097152 | Maximum request size |
 | `PROXYWEB_QUERY_SECONDS` | 30 | Read/write timeout for queries and SQL changes |
 | `PROXYWEB_RESULT_ROWS` | 5000 | Maximum rows returned by an editor query or report |
+| `PROXYWEB_DIFF_ROWS` | 50000 | Maximum rows per table and layer the config diff compares |
 | `PROXYWEB_EXPORT_BYTES` | 16777216 | Maximum size of a YAML export, database dump or CSV |
 | `PROXYWEB_SECURE_COOKIE` | automatic | The session cookie is Secure on HTTPS requests (behind a TLS proxy this needs `PROXYWEB_TRUST_PROXY=1`). `1` forces it on, `0` off |
 | `PROXYWEB_ENFORCE_CSP` | off | Set to `1` to enforce the Content Security Policy (it is sent report-only by default) |

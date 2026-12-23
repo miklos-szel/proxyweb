@@ -299,7 +299,7 @@
 <div class="settings-header">
     <div class="container d-flex align-items-center gap-3 flex-wrap">
         <a href="/" class="app-icon-link">
-            <img src="/static/images/app_icon.png" alt="ProxyWeb" class="app-icon">
+            <img src="{{ asset('images/app_icon.png') }}" alt="ProxyWeb" class="app-icon">
         </a>
         <h1 class="page-title">
             <i class="fas fa-cog"></i> Settings
@@ -736,7 +736,7 @@
     }
 })();
 </script>
-<script src="/static/js/settings.js"></script>
+<script src="{{ asset('js/settings.js') }}"></script>
 {% if save_error %}
 <script>
 // A rejected raw-YAML save re-renders with the submitted text: open the raw

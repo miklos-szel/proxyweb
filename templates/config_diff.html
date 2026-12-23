@@ -595,8 +595,11 @@ function displayDiff(diffData) {
                         </span>
                     </div>
                     <div class="comparison-unavailable-note">
-                        Could not read the ${escapeHtml(layers)} layer, so this table was not
-                        compared. Check the ProxySQL admin connection and refresh.
+                        ${stats.too_large
+                            ? `Too large to compare: the ${escapeHtml(layers)} layer has more rows than
+                               PROXYWEB_DIFF_ROWS allows.`
+                            : `Could not read the ${escapeHtml(layers)} layer, so this table was not
+                               compared. Check the ProxySQL admin connection and refresh.`}
                     </div>
                 </div>`;
             return;

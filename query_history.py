@@ -40,6 +40,40 @@ def _valid_history_server(server):
 
 # Oldest entries are dropped beyond this; every append rewrites the file.
 HISTORY_MAX_ENTRIES = 1000
+# Statements can be megabytes long, so the file size is bounded too. The newest
+# entry is always kept.
+HISTORY_MAX_BYTES = 1_048_576
+
+# Parsed files by path, valid while the file's signature is unchanged: every
+# page shows the last ten entries.
+_cache = {}
+
+
+def _bounded(history):
+    """The newest entries that fit both limits."""
+    kept, size = [], 0
+    for entry in reversed(history[-HISTORY_MAX_ENTRIES:]):
+        size += len(json.dumps(entry, indent=2))
+        if kept and size > HISTORY_MAX_BYTES:
+            break
+        kept.append(entry)
+    return kept[::-1]
+
+
+def _load_cached(path):
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return _read_history_file(path)
+    signature = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+    cached = _cache.get(path)
+    if not cached or cached[0] != signature:
+        try:
+            cached = (signature, _read_history_file(path, strict=True))
+        except (OSError, ValueError):
+            return _read_history_file(path)  # logs why; a failure is not cached
+        _cache[path] = cached
+    return list(cached[1])
 
 
 def _history_path(server):
@@ -146,7 +180,7 @@ def append_query_history(server, sql, user='admin'):
         fcntl.flock(lock, fcntl.LOCK_EX)
         history = _read_history_file(path, strict=True)
         history.append(entry)
-        atomic_write(path, json.dumps(history[-HISTORY_MAX_ENTRIES:], indent=2))
+        atomic_write(path, json.dumps(_bounded(history), indent=2))
 
 
 def load_query_history(server, limit=None, redacted_only=False):
@@ -165,7 +199,7 @@ def load_query_history(server, limit=None, redacted_only=False):
     """
     if not _valid_history_server(server):
         return []
-    history = _read_history_file(_history_path(server))
+    history = _load_cached(_history_path(server))
     if redacted_only:
         history = [e for e in history if e.get('redacted')]
     if limit:
