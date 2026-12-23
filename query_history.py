@@ -108,25 +108,46 @@ def _read_history_file(path, strict=False):
 # Not valid SQL on purpose: re-running a redacted entry must fail instead of
 # storing the placeholder as somebody's password.
 REDACTED = '<redacted>'
-_CREDENTIAL_WORD = r'\w*(?:passw|credential|secret)\w*'
-_SENSITIVE_SQL = re.compile(
-    _CREDENTIAL_WORD + r'|\b(?:INSERT|REPLACE)\b.*?\w+_users\b', re.I | re.S)
-_STRING_LITERAL = re.compile(r"'(?:[^']|'')*(?:'|$)|\"(?:[^\"]|\"\")*(?:\"|$)")
-_UNQUOTED_SECRET = re.compile(r'(' + _CREDENTIAL_WORD + r'[`\]]?\s*=\s*)[^\s\'"<,;)][^\s,;)]*', re.I)
-_NUMBER = re.compile(r'(?<![\w`.])\d[\w.]*')
+_CREDENTIAL_NAME = re.compile(r'passw|credential|secret', re.I)
+_INSERT = re.compile(r'\b(?:INSERT|REPLACE)\b', re.I)
+_USERS_TABLE = re.compile(r'_users\b', re.I)
+# Comments, strings and quoted identifiers are read together, so a quote inside
+# one cannot shift where another starts. No alternative can backtrack.
+_TOKEN = re.compile(r"""
+    (?P<comment> --[^\n]* | \#[^\n]* | /\*.*?(?:\*/|\Z) )
+  | (?P<string>  '(?:[^']|'')*(?:'|\Z) | "(?:[^"]|"")*(?:"|\Z) )
+  | (?P<name>    `[^`]*(?:`|\Z) | \[[^\]]*(?:\]|\Z) )
+  | (?P<space>   \s+ )
+  | (?P<number>  \d[\w.]* )
+  | (?P<word>    \w+ )
+  | (?P<other>   . )""", re.S | re.X)
 
 
 def redact_sql(sql):
-    """``sql`` without credentials. A statement that sets or compares a
-    password or credential, or inserts into a users table, loses all its
-    literals: which one is the secret depends on column order, so none is kept."""
-    if not _SENSITIVE_SQL.search(sql):
+    """``sql`` without credentials. A statement that mentions a password or
+    credential, or inserts into a users table, loses every literal, every value
+    after ``=`` and its comments: which one is the secret depends on column
+    order and names, so none is kept."""
+    if not (_CREDENTIAL_NAME.search(sql) or (_INSERT.search(sql) and _USERS_TABLE.search(sql))):
         return sql
-    redacted = _UNQUOTED_SECRET.sub(r'\1' + REDACTED, _STRING_LITERAL.sub(REDACTED, sql))
-    values = re.search(r'\bVALUES\b', redacted, re.I)
-    if values:
-        redacted = redacted[:values.end()] + _NUMBER.sub(REDACTED, redacted[values.end():])
-    return redacted
+    out = []
+    state = None  # 'expect' after "=", 'value' inside the unquoted value following it
+    for match in _TOKEN.finditer(sql):
+        kind, text = match.lastgroup, match.group()
+        if kind == 'comment':
+            kind, text = 'space', ' '
+        if state == 'value':
+            if kind != 'space' and text not in (',', ';', ')'):
+                continue
+            state = None
+        if kind == 'space' or text == '=':
+            state = 'expect' if text == '=' else state
+        elif state == 'expect':
+            state, text = 'value', REDACTED
+        elif kind in ('string', 'number'):
+            text = REDACTED
+        out.append(text)
+    return ''.join(out)
 
 
 def append_query_history(server, sql, user='admin'):

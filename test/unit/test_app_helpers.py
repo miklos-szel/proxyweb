@@ -272,6 +272,18 @@ class TestFlaskRouteGuards(unittest.TestCase):
                 self.assertFalse(proxyweb_app._is_read_only_sql(sql))
         self.assertTrue(proxyweb_app._is_read_only_sql("SELECT 'C:\\dir\\' AS path"))
 
+    def test_connection_test_uses_the_tls_options_a_save_keeps(self):
+        self._admin_session()
+        cfg = proxyweb_app.mdb.get_config()
+        cfg['servers'] = {'s': {'dsn': [{'host': 'old', 'port': 1, 'user': 'u', 'passwd': 'stored', 'ssl_ca': '/ca.pem'}]}}
+        with patch.object(proxyweb_app.mdb, 'get_config', return_value=cfg), \
+             patch.object(proxyweb_app.mdb, 'test_server_connection', return_value={'success': True}) as probe:
+            self.client.post('/settings/test_connection/', headers={'X-CSRF-Token': 't'},
+                             json={'server': 's', 'host': 'new', 'port': '1', 'user': 'u', 'passwd': ''})
+        data, tls = probe.call_args.args
+        self.assertEqual(tls, {'ssl_ca': '/ca.pem'})
+        self.assertFalse(data['passwd'], 'the stored password must not go to a changed host')
+
     def test_bracket_identifiers_in_read_only_gate(self):
         """SQLite also quotes identifiers as [name]. The quote inside looked like
         the start of a literal and hid the second statement. (ProxySQL 3.0.6

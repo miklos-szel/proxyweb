@@ -3,6 +3,7 @@
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -63,7 +64,33 @@ class TestHistoryRedaction(unittest.TestCase):
                 redacted = query_history.redact_sql(sql)
                 self.assertNotIn("cret", redacted.replace("credentials", ""))
                 self.assertIn("<redacted>", redacted)
-        self.assertNotIn("5317", query_history.redact_sql("INSERT INTO mysql_users VALUES ('bob', 5317)"))
+
+    def test_unusual_forms_are_removed(self):
+        """Numbers outside VALUES were kept, and a quote inside a comment made
+        the password look like plain SQL."""
+        for sql in (
+            "INSERT INTO mysql_users VALUES ('bob', 5317)",
+            "INSERT INTO mysql_users(username,password) SELECT 'bob', 5317",
+            "UPDATE global_variables SET variable_value=5317 WHERE variable_name='mysql-monitor_password'",
+            'UPDATE mysql_users SET "password"=5317',
+            "UPDATE mysql_users SET password=/* a quote: ' */'5317' WHERE username='bob'",
+            "UPDATE mysql_users SET password= -- it's\n '5317'",
+            "UPDATE mysql_users SET password=# it's\n '5317'",
+            "UPDATE mysql_users SET [password]='5317', `it's`=1",
+            "SET admin-admin_credentials=admin:5317",
+        ):
+            with self.subTest(sql=sql):
+                self.assertNotIn("5317", query_history.redact_sql(sql))
+        self.assertEqual(query_history.redact_sql("UPDATE mysql_users SET password='x' WHERE username='bob'"),
+                         "UPDATE mysql_users SET password=<redacted> WHERE username=<redacted>")
+
+    def test_long_statements_take_linear_time(self):
+        """The first patterns took seconds for a few thousand characters."""
+        started = time.monotonic()
+        for sql in ("SELECT '" + "a" * 300_000 + "'", "SELECT password, '" + "a" * 300_000,
+                    "INSERT " * 40_000, "password " + "a " * 100_000):
+            query_history.redact_sql(sql)
+        self.assertLess(time.monotonic() - started, 5)
 
     def test_other_sql_is_unchanged(self):
         for sql in ("SELECT * FROM mysql_users WHERE username='bob'",
