@@ -279,6 +279,71 @@ class TestMysqlCliMissingBinary(unittest.TestCase):
         self.assertIn("mysqldump client binary not found", str(ctx.exception))
 
 
+class TestQueriesPerTablePage(unittest.TestCase):
+    """ProxySQL rebuilds a stats_* table for every statement naming it, and a
+    page of a large digest table took three or four."""
+
+    def setUp(self):
+        mdb.invalidate_config_cache()
+        self.addCleanup(mdb.invalidate_config_cache)
+        self.cur = MagicMock()
+        self.cur.description = [("a",), ("b",), ("total",), ("filtered",)]
+        self.db = {"cnf": {"servers": {"s": {"cur": self.cur}}}}
+        self.enterContext(patch("mdb.db_connect"))
+        mdb._remember_column_names("s", "stats", "t", ["a", "b"])
+
+    def test_page_and_counts_are_one_statement(self):
+        self.cur.fetchall.return_value = [("1", "2", "50", "7")]
+        page = mdb.get_table_content_paginated(self.db, "s", "stats", "t", search_value="x")
+        self.assertEqual(self.cur.execute.call_count, 1)
+        self.assertEqual((page["recordsTotal"], page["recordsFiltered"], page["data"]), (50, 7, [["1", "2"]]))
+
+    def test_empty_page_still_reports_the_counts(self):
+        self.cur.fetchall.return_value = []
+        self.cur.fetchone.return_value = ("50", "0")
+        page = mdb.get_table_content_paginated(self.db, "s", "stats", "t", search_value="x")
+        self.assertEqual((page["recordsTotal"], page["recordsFiltered"], page["data"]), (50, 0, []))
+
+    def test_small_table_view_is_one_statement(self):
+        self.cur.description = [("a",), ("b",), ("n",)]
+        self.cur.fetchall.return_value = [("1", "2", "1")]
+        content = mdb.get_table_metadata(self.db, "s", "main", "t")
+        self.assertEqual(self.cur.execute.call_count, 1)
+        self.assertEqual((content["rows"], content["row_count"], content["column_names"]), ([("1", "2")], 1, ["a", "b"]))
+
+
+class TestConfigDiffPayload(unittest.TestCase):
+    """The diff sent every row of every layer, also for tables in sync, and
+    read layers without any limit."""
+
+    def _diff(self, layers, limit=100):
+        def read(_db, _server, query):
+            layer = "disk" if "disk." in query else "runtime" if "runtime_" in query else "memory"
+            rows = layers[layer]
+            if len(rows) > limit:
+                return {"row_count": 0, "data": [], "column_order": [], "error": f"more than {limit} rows"}
+            return {"row_count": len(rows), "data": rows, "column_order": ["hostname"]}
+        with patch("mdb.db_connect"), patch("mdb.get_config", return_value={"servers": {"s": {}}}), \
+             patch("mdb._list_config_tables", return_value=["mysql_servers"]), \
+             patch("mdb._query_config_layer", side_effect=read):
+            return mdb.get_config_diff("s")["tables"][0]
+
+    def test_rows_are_sent_only_for_tables_that_differ(self):
+        a, b = {"hostname": "a"}, {"hostname": "b"}
+        same = self._diff({"disk": [a], "memory": [a], "runtime": [a]})
+        self.assertEqual([same["databases"][k]["data"] for k in ("disk", "memory", "runtime")], [[], [], []])
+        self.assertEqual(same["stats"]["disk_rows"], 1)
+        changed = self._diff({"disk": [a], "memory": [a, b], "runtime": [a, b]})
+        self.assertEqual(changed["databases"]["memory"]["data"], [a, b])
+
+    def test_oversized_layer_is_reported_not_compared(self):
+        a, b = {"hostname": "a"}, {"hostname": "b"}
+        table = self._diff({"disk": [a], "memory": [a, b], "runtime": [a]}, limit=1)
+        self.assertTrue(table["stats"]["comparison_unavailable"])
+        self.assertTrue(table["stats"]["too_large"])
+        self.assertEqual(table["stats"]["failed_layers"], ["memory"])
+
+
 class TestCliConnectionSafety(unittest.TestCase):
     """The mysql client got ProxyWeb's whole environment (signing key, Okta
     secret) and none of the DSN's TLS options, so writes could travel

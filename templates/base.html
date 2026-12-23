@@ -7,19 +7,19 @@
     <meta name="description" content="Modern web interface for ProxySQL management">
     <meta name="author" content="Miklos 'Mukka' Szel">
     <meta name="csrf-token" content="{{ session.get('csrf_token', '') }}">
-    <link rel="shortcut icon" href="{{ url_for('static', filename='favicon.ico') }}">
+    <link rel="shortcut icon" href="{{ asset('favicon.ico') }}">
 
-    <link rel="stylesheet" href="/static/vendor/@fortawesome/fontawesome-free/css/all.min.css">
-    <link rel="stylesheet" href="/static/vendor/@fontsource-variable/inter/index.css">
-    <link rel="stylesheet" href="/static/vendor/bootstrap/dist/css/bootstrap.min.css">
-    <link rel="stylesheet" href="/static/vendor/datatables.net-bs5/css/dataTables.bootstrap5.min.css">
-    <link rel="stylesheet" href="/static/css/custom.css">
-    <link rel="stylesheet" href="/static/css/workspace.css">
-    <script src="/static/js/workspace.js"></script>
-    <script src="/static/vendor/jquery/dist/jquery.min.js"></script>
-    <script src="/static/vendor/bootstrap/dist/js/bootstrap.bundle.min.js"></script>
-    <script src="/static/vendor/datatables.net/js/jquery.dataTables.min.js"></script>
-    <script src="/static/vendor/datatables.net-bs5/js/dataTables.bootstrap5.min.js"></script>
+    <link rel="stylesheet" href="{{ asset('vendor/@fortawesome/fontawesome-free/css/all.min.css') }}">
+    <link rel="stylesheet" href="{{ asset('vendor/@fontsource-variable/inter/index.css') }}">
+    <link rel="stylesheet" href="{{ asset('vendor/bootstrap/dist/css/bootstrap.min.css') }}">
+    <link rel="stylesheet" href="{{ asset('vendor/datatables.net-bs5/css/dataTables.bootstrap5.min.css') }}">
+    <link rel="stylesheet" href="{{ asset('css/custom.css') }}">
+    <link rel="stylesheet" href="{{ asset('css/workspace.css') }}">
+    <script src="{{ asset('js/workspace.js') }}"></script>
+    <script src="{{ asset('vendor/jquery/dist/jquery.min.js') }}"></script>
+    <script src="{{ asset('vendor/bootstrap/dist/js/bootstrap.bundle.min.js') }}"></script>
+    <script src="{{ asset('vendor/datatables.net/js/jquery.dataTables.min.js') }}"></script>
+    <script src="{{ asset('vendor/datatables.net-bs5/js/dataTables.bootstrap5.min.js') }}"></script>
     {% block head %}{% endblock %}
     <script>
         // Shared DataTables defaults so every table behaves the same;
@@ -192,8 +192,8 @@
 
     </script>
 
-    <script src="/static/js/confirm.js"></script>
-    <script src="/static/js/table.js"></script>
+    <script src="{{ asset('js/confirm.js') }}"></script>
+    <script src="{{ asset('js/table.js') }}"></script>
 
 
 </head>

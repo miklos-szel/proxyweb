@@ -151,7 +151,7 @@ class TestCopyRowButtonShippedToAllTables(unittest.TestCase):
     ]
 
     def page_source(self, resp):
-        self.assertIn('src="/static/js/table.js"', resp.text)
+        self.assertIn('src="/static/js/table.js?v=', resp.text)
         return resp.text + self.pw.get('/static/js/table.js').text
 
     def setUp(self):
@@ -191,7 +191,7 @@ class TestCopyRowButtonAvailableToReadonlyUser(unittest.TestCase):
     RO_PASS = "readonly42"
 
     def page_source(self, resp):
-        self.assertIn('src="/static/js/table.js"', resp.text)
+        self.assertIn('src="/static/js/table.js?v=', resp.text)
         return resp.text + self.pw.get('/static/js/table.js').text
 
     def setUp(self):
@@ -256,7 +256,7 @@ class TestCopySqlScopedToConfigDatabases(unittest.TestCase):
     ]
 
     def page_source(self, resp):
-        self.assertIn('src="/static/js/table.js"', resp.text)
+        self.assertIn('src="/static/js/table.js?v=', resp.text)
         return resp.text + self.pw.get('/static/js/table.js').text
 
     def setUp(self):

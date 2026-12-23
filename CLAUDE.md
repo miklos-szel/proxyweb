@@ -63,6 +63,7 @@ sudo make uninstall
 - **`security.py`** — session policy (`sign_in`, `session_valid`: idle/absolute expiry, sign-out when `auth` changes), the per-IP login limiter (`login_allowed` is a read-only check that aborts 429; `login_failed` records a rejected password — successes are never counted; one flock-guarded JSON file in `PROXYWEB_STATE_DIR`), `can_write(server)`, `signing_key`, and the response headers + audit log line (`headers_and_audit`).
 - **`config_store.py`** — `save()` (validate, lock, revision check → `Conflict`/409, dated snapshot in `config/backups/` + `config.yml.bak`, atomic write, cache drop), `snapshots()`, and secret masking for the structured editor (`masked`, `preserve_secrets`).
 - **`query_history.py`** — per-server query history files under `<PROXYWEB_STATE_DIR>/history/` (default `data/history/`, created 0700; locked append, bounded to 1000 entries).
+- **`static_files.py`** — `asset(filename)` template global (versioned `/static/` URLs; always use it in templates), long caching for them, and gzip for static text only (never for pages: they carry the CSRF token).
 - **`mdb.py`** — All database logic. Connects to ProxySQL via `mysql.connector`, executes queries, parses results, and handles config YAML manipulation.
 - **`oidc.py`** — Minimal OIDC Authorization Code client for Okta SSO (`requests` only, no Authlib). Stateless functions taking current config values, so runtime config edits need no client re-registration.
 - **`config/config.yml`** — Single config file for everything: ProxySQL server DSNs, auth credentials, Flask settings, hidden tables, adhoc report definitions, and SQL shortcut menus.
@@ -180,7 +181,7 @@ All templates extend `base.html`. Key templates:
 - `config_diff.html` — shows differences between ProxySQL Disk/Memory/Runtime configs
 - `query_history.html` — full query history page per server with DataTables, copy, and clear
 
-Browser code lives in `static/js/`: `table.js` (inline editing, row APIs, `executeProxySQLCommand`), `confirm.js` (`bindModalConfirm`/`confirmAction`, the SQL review dialog; the typed server name is required only for LOAD/SAVE when `PROD_CONFIRM` is set), `editor.js` (CodeMirror + Format SQL), `columns.js` (Columns menu / Reset columns), `workspace.js` (theme), `settings.js`. Third-party assets are vendored in `static/vendor/` by `npm run vendor` (`misc/vendor.mjs`); never link a CDN.
+Browser code lives in `static/js/`: `table.js` (inline editing, row APIs, `executeProxySQLCommand`), `confirm.js` (`bindModalConfirm`/`confirmAction`, the SQL review dialog; the typed server name is required only for LOAD/SAVE when `PROD_CONFIRM` is set), `editor.js` (CodeMirror + Format SQL), `columns.js` (Columns menu / Reset columns), `workspace.js` (theme), `settings.js`. Third-party assets are vendored in `static/vendor/` by `npm run vendor` (`misc/vendor.mjs`); never link a CDN. A new top-level Python module must be added to the `install` target in `Makefile`.
 
 Browser acceptance checks (Playwright + axe) are in `test/browser.py`; see `test/README.md`.
 
@@ -309,3 +310,7 @@ Rules:
 | `[']` (a SQLite bracket identifier) opened a string literal in the read-only gate and hid a second statement | `TestFlaskRouteGuards.test_bracket_identifiers_in_read_only_gate` (unit) |
 | the mysql CLI ignored the DSN's TLS options and inherited `PROXYWEB_*` secrets; a structured settings save dropped the TLS options | `TestCliConnectionSafety` (unit) |
 | the session cookie lacked Secure behind a trusted TLS proxy | `TestFlaskRouteGuards.test_session_cookie_is_secure_on_https` (unit) |
+| a page of a large table took 3–4 queries, each rebuilding ProxySQL's `stats_*` table | `TestQueriesPerTablePage` (unit) |
+| the config diff sent every row of in-sync tables and read layers without a limit | `TestConfigDiffPayload` (unit) |
+| query history was parsed on every page and its file size was unbounded | `TestHistoryBoundsAndCache` (unit) |
+| static files were revalidated on every page and never compressed; `make install` could miss a module | `TestStaticFiles` (unit) |

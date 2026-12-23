@@ -29,6 +29,18 @@ Tagged releases live at <https://github.com/miklos-szel/proxyweb/releases>.
   `PROXYWEB_TRUST_PROXY=1`); `PROXYWEB_SECURE_COOKIE=0` or `1` overrides it.
 - The read-only SQL check understands SQLite's `[name]` identifiers.
 
+### Performance
+- A page of a large table and its row counts are read with one query instead of
+  three or four, and a small table with one instead of two. ProxySQL rebuilds
+  `stats_*` tables for every query that names them.
+- The config diff sends rows only for tables that differ, and reports a table as
+  too large when a layer has more than `PROXYWEB_DIFF_ROWS` (50000) rows.
+- Query history files are limited to 1 MB as well as 1000 entries, and parsed
+  only when they change.
+- Scripts, styles and images have versioned URLs that browsers may cache for a
+  year; scripts and styles are sent gzip-compressed. Pages are not compressed,
+  as they carry the CSRF token.
+
 ## [2.7.0] — 2026-12-15
 
 ### Security

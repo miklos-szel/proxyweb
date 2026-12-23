@@ -675,6 +675,46 @@ class TestEntrypoint(unittest.TestCase):
         self.assertIn('--timeout ${WEBSERVER_TIMEOUT}', unit)
 
 
+class TestStaticFiles(unittest.TestCase):
+    """Browsers revalidated every script and stylesheet on every page and got
+    them uncompressed."""
+
+    def get(self, path, **headers):
+        resp = proxyweb_app.app.test_client().get(path, headers=headers)
+        self.addCleanup(resp.close)
+        return resp
+
+    def test_versioned_urls_are_cached_for_good_and_others_are_not(self):
+        with proxyweb_app.app.test_request_context():
+            url = proxyweb_app.app.jinja_env.globals['asset']('js/table.js')
+        self.assertIn('immutable', self.get(url).headers['Cache-Control'])
+        for path in ('/static/js/table.js', '/static/js/table.js?v=outdated'):
+            self.assertNotIn('immutable', self.get(path).headers.get('Cache-Control', ''))
+
+    def test_gzip_only_for_static_text_when_accepted(self):
+        import gzip
+        path = '/static/js/table.js'
+        plain = self.get(path)
+        self.assertNotIn('Content-Encoding', plain.headers)
+        packed = self.get(path, **{'Accept-Encoding': 'gzip'})
+        self.assertEqual(packed.headers['Content-Encoding'], 'gzip')
+        self.assertIn('Accept-Encoding', packed.headers['Vary'])
+        self.assertEqual(gzip.decompress(packed.data), plain.data)
+        self.assertEqual(int(packed.headers['Content-Length']), len(packed.data))
+        again = self.get(path, **{'Accept-Encoding': 'gzip', 'If-None-Match': packed.headers['ETag']})
+        self.assertEqual(again.status_code, 304)
+        # Pages carry the CSRF token, so they must never be compressed.
+        self.assertNotIn('Content-Encoding', self.get('/login', **{'Accept-Encoding': 'gzip'}).headers)
+        self.assertNotIn('Content-Encoding', self.get('/static/favicon.ico', **{'Accept-Encoding': 'gzip'}).headers)
+
+    def test_make_install_copies_every_module(self):
+        import pathlib
+        makefile = pathlib.Path('Makefile').read_text()
+        for module in pathlib.Path('.').glob('*.py'):
+            with self.subTest(module=module.name):
+                self.assertIn(module.name, makefile)
+
+
 class TestInlineHandlers(unittest.TestCase):
     """A value quoted inside a double-quoted inline handler is unsafe even when
     HTML-escaped: the browser decodes &#39; back to ' before running the code,
