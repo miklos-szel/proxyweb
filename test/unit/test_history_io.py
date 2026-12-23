@@ -1,9 +1,14 @@
 """Local history I/O regressions; run with `python3 -m unittest discover -s test/unit`."""
 
+import json
+import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+import query_history
 
 
 class TestQueryHistoryReadFailures(unittest.TestCase):
@@ -39,6 +44,68 @@ class TestQueryHistoryReadFailures(unittest.TestCase):
                 query_history.append_query_history(bad, 'SELECT 1')
                 self.assertEqual(query_history.load_query_history(bad), [])
             self.assertEqual(list(Path(directory).iterdir()), [])
+
+
+class TestHistoryRedaction(unittest.TestCase):
+    """Query history stored passwords in plain text and showed them to
+    read-only users."""
+
+    def test_credentials_are_removed(self):
+        for sql in (
+            "INSERT INTO mysql_users(username,password) VALUES ('bob','s3cret')",
+            "REPLACE INTO pgsql_users VALUES ('bob', \"s3cret\", 1)",
+            "UPDATE mysql_users SET password = 's3''cret' WHERE username='bob'",
+            "UPDATE mysql_users SET `password`=s3cret WHERE username='bob'",
+            "SET admin-admin_credentials='admin:s3cret'",
+            "SET mysql-monitor_password=s3cret; LOAD MYSQL VARIABLES TO RUNTIME",
+            "UPDATE global_variables SET variable_value='s3cret' WHERE variable_name='mysql-monitor_password'",
+        ):
+            with self.subTest(sql=sql):
+                redacted = query_history.redact_sql(sql)
+                self.assertNotIn("cret", redacted.replace("credentials", ""))
+                self.assertIn("<redacted>", redacted)
+
+    def test_unusual_forms_are_removed(self):
+        """Numbers outside VALUES were kept, and a quote inside a comment made
+        the password look like plain SQL."""
+        for sql in (
+            "INSERT INTO mysql_users VALUES ('bob', 5317)",
+            "INSERT INTO mysql_users(username,password) SELECT 'bob', 5317",
+            "UPDATE global_variables SET variable_value=5317 WHERE variable_name='mysql-monitor_password'",
+            'UPDATE mysql_users SET "password"=5317',
+            "UPDATE mysql_users SET password=/* a quote: ' */'5317' WHERE username='bob'",
+            "UPDATE mysql_users SET password= -- it's\n '5317'",
+            "UPDATE mysql_users SET password=# it's\n '5317'",
+            "UPDATE mysql_users SET [password]='5317', `it's`=1",
+            "SET admin-admin_credentials=admin:5317",
+        ):
+            with self.subTest(sql=sql):
+                self.assertNotIn("5317", query_history.redact_sql(sql))
+        self.assertEqual(query_history.redact_sql("UPDATE mysql_users SET password='x' WHERE username='bob'"),
+                         "UPDATE mysql_users SET password=<redacted> WHERE username=<redacted>")
+
+    def test_long_statements_take_linear_time(self):
+        """The first patterns took seconds for a few thousand characters."""
+        started = time.monotonic()
+        for sql in ("SELECT '" + "a" * 300_000 + "'", "SELECT password, '" + "a" * 300_000,
+                    "INSERT " * 40_000, "password " + "a " * 100_000):
+            query_history.redact_sql(sql)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_other_sql_is_unchanged(self):
+        for sql in ("SELECT * FROM mysql_users WHERE username='bob'",
+                    "UPDATE mysql_users SET active=0 WHERE username='bob'",
+                    "INSERT INTO mysql_servers(hostname) VALUES ('db1')"):
+            self.assertEqual(query_history.redact_sql(sql), sql)
+
+    def test_older_entries_are_hidden_from_readonly_users(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(query_history, "HISTORY_DIR", directory):
+            with open(os.path.join(directory, "s.json"), "w") as f:
+                json.dump([{"sql": "old", "timestamp": "t", "user": "admin"}], f)
+            query_history.append_query_history("s", "SELECT 1")
+            self.assertEqual([e["sql"] for e in query_history.load_query_history("s", redacted_only=True)], ["SELECT 1"])
+            self.assertEqual(len(query_history.load_query_history("s")), 2)
 
 
 class TestHistoryFollowsStateDir(unittest.TestCase):

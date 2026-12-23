@@ -21,6 +21,9 @@ __license__ = "GPLv3"
 import mysql.connector
 import copy
 import errno
+import functools
+import hmac
+import secrets
 import logging
 import tempfile
 import os
@@ -137,6 +140,53 @@ def redact_sensitive(value):
     if isinstance(value, (list, tuple)):
         return [redact_sensitive(v) for v in value]
     return value
+
+
+# Credentials shown to the read-only role are replaced by this. ProxySQL keeps
+# them in *_users.password and in variables such as admin-admin_credentials;
+# matching on names covers every layer (disk, memory, runtime, stats).
+CREDENTIAL_MASK = '********'
+_CREDENTIAL_WORDS = ('password', 'passwd', 'credential', 'secret')
+
+
+def _is_credential_name(name):
+    return any(word in str(name).lower() for word in _CREDENTIAL_WORDS)
+
+
+def _table_source(qualified, column_names, hide_credentials):
+    """FROM source for reading a table. With ``hide_credentials`` it is a
+    subquery that already returns the mask, so counting, searching and sorting
+    all work on the mask and cannot be used to guess the value behind it."""
+    if not hide_credentials:
+        return qualified
+    is_variables = {'variable_name', 'variable_value'} <= set(column_names)
+    masked = False
+    columns = []
+    for col in column_names:
+        ident = _quote_ident(col)
+        if _is_credential_name(col):
+            columns.append(f"'{CREDENTIAL_MASK}' AS {ident}")
+            masked = True
+        elif is_variables and col == 'variable_value':
+            secret = ' OR '.join(f"lower(variable_name) LIKE '%{word}%'" for word in _CREDENTIAL_WORDS)
+            columns.append(f"CASE WHEN {secret} THEN '{CREDENTIAL_MASK}' ELSE {ident} END AS {ident}")
+            masked = True
+        else:
+            columns.append(ident)
+    return f"(SELECT {', '.join(columns)} FROM {qualified}) AS masked" if masked else qualified
+
+
+def _mask_diff_row(table_name, row, key):
+    """Copy of a config-diff row with credentials masked. The mask carries a
+    short fingerprint, keyed per request and per row, so a value that differs
+    between layers still shows as a difference without being readable."""
+    masked = dict(row)
+    for col, value in row.items():
+        if _is_credential_name(col) or (
+                col == 'variable_value' and _is_credential_name(row.get('variable_name'))):
+            text = json.dumps([table_name, _row_identity(table_name, row), col, value], default=str)
+            masked[col] = f"{CREDENTIAL_MASK} (#{hmac.digest(key, text.encode(), 'sha256').hex()[:8]})"
+    return masked
 
 
 def _quote_ident(name):
@@ -556,7 +606,8 @@ def format_yaml_value(value):
       whitespace, contain control/YAML-significant characters, start with `-`/`'`,
       or match YAML reserved scalar keywords, in which case they are wrapped in
       double quotes (with `\\`, `"`, `\\n`, `\\r`, `\\t` escaped).
-    - lists and other types are stringified and wrapped in double quotes.
+    - lists become a flow sequence (`[a, b]`).
+    - other types are stringified and wrapped in double quotes.
 
     Returns:
         A string containing the YAML-friendly representation of `value`.
@@ -581,7 +632,7 @@ def format_yaml_value(value):
             return _yaml_double_quote(value)
         return value
     if isinstance(value, list):
-        return _yaml_double_quote(str(value))
+        return '[' + ', '.join(format_yaml_value(item) for item in value) + ']'
     return _yaml_double_quote(str(value))
 
 
@@ -753,6 +804,12 @@ def _form_global_section(form_data, existing_skip_vars=None):
     section['filter_tables'] = _form_checkbox(form_data.get('global_filter_tables', ''))
     section['prod_confirm_load_save'] = _form_checkbox(form_data.get('global_prod_confirm_load_save', ''))
 
+    # Only written when the form carries the marker: a client that does not know
+    # the setting must not switch the protection off (it defaults to on).
+    if form_data.get('global_readonly_hide_credentials_submitted') == '1':
+        section['readonly_hide_credentials'] = _form_checkbox(
+            form_data.get('global_readonly_hide_credentials', ''))
+
     if 'global_sqlite_db_path' in form_data:
         section['sqlite_db_path'] = form_data['global_sqlite_db_path']
 
@@ -798,7 +855,10 @@ def _form_servers_section(form_data):
                         dsn[field] = int(str(value).strip())
                     else:
                         dsn[field] = value
+            # TLS options have no form field; config_store.preserve_secrets
+            # carries the stored ones over.
             if dsn:
+                dsn.update(form_data.get(f'server_{i}_dsn_{j}_tls') or {})
                 server_config['dsn'].append(dsn)
 
         # Optional read_only override
@@ -1034,12 +1094,13 @@ def db_connect(db, server, dictionary=True, force_reconnect=False):
         raise ValueError(e)
 
 
-def test_server_connection(dsn):
+def test_server_connection(dsn, tls=None):
     """Test connecting to a ProxySQL admin interface with the given DSN dict.
 
     Returns ``{'success': True, 'message': ...}`` on success or
     ``{'success': False, 'error': ...}`` on failure. Credentials are never
-    included in returned error messages.
+    included in returned error messages. ``tls`` holds the stored DSN's TLS
+    options, so the test connects the way ProxyWeb will.
     """
     host = str(dsn.get('host') or '').strip()
     user = str(dsn.get('user') or '').strip()
@@ -1057,7 +1118,7 @@ def test_server_connection(dsn):
     cur = None
     try:
         try:
-            conn.connect(host=host, port=port, user=user, passwd=passwd, db=db_name,
+            conn.connect(**(tls or {}), host=host, port=port, user=user, passwd=passwd, db=db_name,
                          raise_on_warnings=True, get_warnings=True, connection_timeout=3, read_timeout=QUERY_TIMEOUT, write_timeout=QUERY_TIMEOUT)
         except mysql.connector.Error as err:
             msg = str(err).lower()
@@ -1517,12 +1578,13 @@ def _calculate_table_differences(disk_data, memory_data, runtime_data, table_nam
     return differences, has_diffs
 
 
-def get_config_diff(server=None):
+def get_config_diff(server=None, hide_credentials=False):
     """
     Compute configuration differences for ProxySQL tables across disk, memory, and runtime layers.
     
     Parameters:
         server (str): Name of the server configuration to use when connecting (e.g., 'proxysql').
+        hide_credentials (bool): Mask passwords and credential variables in the result.
     
     Returns:
         dict: A result dictionary with keys:
@@ -1633,6 +1695,16 @@ def get_config_diff(server=None):
             diff_result['summary']['total_tables'] += 1
             diff_result['tables'].append(table_diff)
 
+        if hide_credentials:
+            # After diffing, so a changed password is still reported.
+            key = secrets.token_bytes(32)
+            for table in diff_result['tables']:
+                name = table['table_name']
+                for layer in table['databases'].values():
+                    layer['data'] = [_mask_diff_row(name, row, key) for row in layer['data']]
+                for pair in table['differences'].values():
+                    for side, rows in pair.items():
+                        pair[side] = [_mask_diff_row(name, row, key) for row in rows]
         return diff_result
 
     except Exception as e:
@@ -1668,12 +1740,14 @@ def get_column_names(db, server, database, table):
         raise ValueError(e)
 
 
-def get_table_metadata(db, server, database, table, server_side_threshold=1000):
+def get_table_metadata(db, server, database, table, server_side_threshold=1000,
+                       hide_credentials=False):
     """Return column names, row count, and misc config.
 
     Tables with fewer than *server_side_threshold* rows are fetched inline
     (client-side DataTables).  Larger tables return an empty row list and
     ``server_side=True`` so the browser fetches pages via ``/api/table_data``.
+    ``hide_credentials`` masks passwords and credential variables.
     """
     try:
         db_connect(db, server=server, dictionary=False)
@@ -1685,7 +1759,12 @@ def get_table_metadata(db, server, database, table, server_side_threshold=1000):
 
             if row_count < server_side_threshold and row_count <= MAX_ROWS:
                 # Small table – fetch all rows inline (client-side mode)
-                cur.execute(f"SELECT * FROM {qualified} ORDER BY 1")
+                source = qualified
+                if hide_credentials:
+                    cur.execute(f"SELECT * FROM {qualified} LIMIT 0")
+                    source = _table_source(qualified, [i[0] for i in cur.description], True)
+                    cur.fetchall()
+                cur.execute(f"SELECT * FROM {source} ORDER BY 1")
                 rows = cur.fetchall()
                 column_names = [i[0] for i in cur.description]
                 content = {
@@ -1717,8 +1796,11 @@ def get_table_metadata(db, server, database, table, server_side_threshold=1000):
 def get_table_content_paginated(db, server, database, table,
                                 start=0, length=100,
                                 search_value='',
-                                order_column=0, order_dir='asc'):
-    """Return a page of rows for DataTables server-side processing."""
+                                order_column=0, order_dir='asc',
+                                hide_credentials=False):
+    """Return a page of rows for DataTables server-side processing.
+    ``hide_credentials`` masks passwords and credential variables, also for
+    search and sort."""
     length = min(max(int(length), 1), MAX_PAGE_ROWS)
     start = max(int(start), 0)
     if order_dir not in ('asc', 'desc'):
@@ -1745,7 +1827,8 @@ def get_table_content_paginated(db, server, database, table,
             order_column = max(0, min(int(order_column), len(column_names) - 1))
             order_col_name = _quote_ident(column_names[order_column])
 
-            qualified_table = f"{_quote_ident(database)}.{_quote_ident(table)}"
+            qualified_table = _table_source(
+                f"{_quote_ident(database)}.{_quote_ident(table)}", column_names, hide_credentials)
 
             # Total count (unfiltered)
             cur.execute(f"SELECT COUNT(*) FROM {qualified_table}")
@@ -1863,13 +1946,19 @@ def execute_adhoc_query(db, server, sql):
         _safe_close_conn(db, server)
         raise ValueError(e)
 
-def execute_adhoc_report(db, server, is_read_only):
+CREDENTIAL_QUERY_REFUSED = ("Read-only users cannot query tables or variables that hold credentials. "
+                            "Open the table from the menu to see it with credentials hidden.")
+
+
+def execute_adhoc_report(db, server, is_read_only, reads_credentials=lambda sql: False):
     """
     Run configured ad-hoc SQL reports for a server and collect their results.
     
     Parameters:
         db: Runtime context dictionary used to store connection/cursor state.
         server (str): Name of the server to run reports against.
+        is_read_only: Predicate; reports it rejects are not run.
+        reads_credentials: Predicate; reports it matches are not run either.
     
     Returns:
         list[dict]: A list of result dictionaries, each containing:
@@ -1901,6 +1990,10 @@ def execute_adhoc_report(db, server, is_read_only):
         }
         if not is_read_only(item_sql):
             result["error"] = "Reports require a single read-only SELECT."
+            adhoc_results.append(result)
+            continue
+        if reads_credentials(item_sql):
+            result["error"] = CREDENTIAL_QUERY_REFUSED
             adhoc_results.append(result)
             continue
         # One broken report (e.g. a table missing on this ProxySQL version)
@@ -1973,6 +2066,63 @@ def get_read_only(server):
 
 
 
+# Environment the MySQL client programs may see. ProxyWeb's own environment
+# holds secrets (PROXYWEB_SECRET_KEY, passwords, Okta) they have no use for.
+_CLI_ENV = ('PATH', 'HOME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TMPDIR', 'LD_LIBRARY_PATH',
+            'SSL_CERT_FILE', 'SSL_CERT_DIR')
+
+
+class UnsupportedTlsOption(ValueError):
+    """A DSN TLS option the mysql command-line client cannot apply."""
+
+
+def tls_options(dsn):
+    """The TLS options (mysql.connector names) of a DSN entry. A null option
+    means the default; it is left out, as a settings save would write ''."""
+    return {k: v for k, v in dsn.items() if str(k).startswith(('ssl_', 'tls_')) and v is not None}
+
+
+def _cli_env():
+    return {name: os.environ[name] for name in _CLI_ENV if name in os.environ}
+
+
+@functools.lru_cache(maxsize=None)
+def _is_mariadb_client(binary):
+    result = subprocess.run([binary, '--version'], capture_output=True, timeout=10, env=_cli_env())
+    return b'mariadb' in result.stdout.lower()
+
+
+def _tls_cli_args(dsn, binary):
+    """Command-line equivalents of the DSN's TLS options, so writes and dumps
+    are protected like reads. An option without one raises
+    UnsupportedTlsOption rather than being dropped silently."""
+    options = {k: v for k, v in tls_options(dsn).items() if v not in (None, '', False)}
+    if not options:
+        return []
+    mariadb = _is_mariadb_client(binary)
+    if options.pop('ssl_disabled', None):
+        return ['--skip-ssl'] if mariadb else ['--ssl-mode=DISABLED']
+    verify_cert = options.pop('ssl_verify_cert', False)
+    verify_identity = options.pop('ssl_verify_identity', False)
+    if mariadb:
+        # MariaDB's client only offers both checks together: with
+        # ssl_verify_cert alone it also checks the host name.
+        args = ['--ssl-verify-server-cert'] if verify_cert or verify_identity else ['--ssl']
+    else:
+        args = ['--ssl-mode=' + ('VERIFY_IDENTITY' if verify_identity
+                                 else 'VERIFY_CA' if verify_cert else 'REQUIRED')]
+    for key in ('ssl_ca', 'ssl_cert', 'ssl_key', 'ssl_cipher'):
+        if key in options:
+            args.append(f"--{key.replace('_', '-')}={options.pop(key)}")
+    versions = options.pop('tls_versions', None)
+    if versions:
+        args.append('--tls-version=' + (versions if isinstance(versions, str) else ','.join(versions)))
+    if options:
+        raise UnsupportedTlsOption('The mysql client cannot apply the DSN option(s): '
+                                   + ', '.join(sorted(options)))
+    return args
+
+
 def _run_mysql_cli(server, binary, args, input_sql=None, timeout=30):
     """Run the ``mysql``/``mysqldump`` client against ``server``'s first DSN.
 
@@ -1981,8 +2131,9 @@ def _run_mysql_cli(server, binary, args, input_sql=None, timeout=30):
     and KeyError/IndexError/TypeError when the server has no usable DSN.
     """
     dsn = get_config()['servers'][server]['dsn'][0]
-    cmd = [binary, '-h', str(dsn['host']), '-P', str(dsn['port']), '-u', str(dsn['user'])] + args
-    env = os.environ.copy()
+    cmd = [binary, '-h', str(dsn['host']), '-P', str(dsn['port']), '-u', str(dsn['user'])]
+    cmd += _tls_cli_args(dsn, binary) + args
+    env = _cli_env()
     env['MYSQL_PWD'] = str(dsn['passwd'])
     if binary == 'mysqldump':
         with tempfile.TemporaryFile() as output:
@@ -2040,6 +2191,9 @@ def execute_change(db, server, sql, check_match=False):
     except (KeyError, IndexError, TypeError) as e:
         logging.error("No usable DSN for server %s: %r", server, e)
         return f"ERROR: no DSN configured for server {server}"
+    except UnsupportedTlsOption as e:
+        logging.error("Change not sent to %s: %s", server, e)
+        return f"ERROR: {e}"
 
     error_msg = proc.stderr.decode('utf-8', errors='replace')
     if proc.returncode != 0 and not error_msg:

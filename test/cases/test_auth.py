@@ -186,7 +186,7 @@ class TestReadOnlyUser(unittest.TestCase):
         s.get(f"/{SERVER}/{DATABASE}/global_variables/")
         resp = s.post_form(
             f"/{SERVER}/{DATABASE}/global_variables/sql/",
-            data={"sql": "SELECT 1 AS test FROM global_variables LIMIT 1"},
+            data={"sql": "SELECT 1 AS test FROM mysql_servers LIMIT 1"},
         )
         self.assertEqual(resp.status_code, 200)
         self.assertNotIn("Read-only user cannot execute", resp.text)
@@ -245,6 +245,79 @@ class TestReadOnlyUser(unittest.TestCase):
         )
         self.assertEqual(resp.status_code, 200)
         self.assertIn("Read-only user cannot execute", resp.text)
+
+
+class TestReadOnlyCredentialsHidden(unittest.TestCase):
+    """Read-only users could read ProxySQL's credentials (mysql_users.password,
+    admin-admin_credentials) through every read path, then connect to ProxySQL
+    directly and bypass their role."""
+
+    SECRETS = ("proxypass2", "radmin:radmin", "envsecret42")
+
+    def setUp(self):
+        self.s = ProxyWebSession()
+        self.s.login(username="readonly", password="readonly42")
+
+    def assertHidden(self, text):
+        for secret in self.SECRETS:
+            self.assertNotIn(secret, text)
+
+    def test_table_views_are_masked(self):
+        for path in ("main/mysql_users", "disk/mysql_users", "main/runtime_mysql_users",
+                     "main/global_variables", "main/runtime_global_variables"):
+            with self.subTest(path=path):
+                text = self.s.get(f"/{SERVER}/{path}/").text
+                self.assertHidden(text)
+                self.assertIn("********", text)
+
+    def test_table_data_is_masked_and_cannot_be_probed_by_search(self):
+        rows = self.s.get_table_data(SERVER, DATABASE, "mysql_users")
+        self.assertTrue(rows["data"])
+        self.assertHidden(str(rows))
+        found = self.s.get_table_data(SERVER, DATABASE, "mysql_users", **{"search[value]": "proxypass"})
+        self.assertEqual(found["recordsFiltered"], 0)
+        found = self.s.get_table_data(SERVER, DATABASE, "global_variables", **{"search[value]": "radmin:rad"})
+        self.assertEqual(found["recordsFiltered"], 0)
+        # Ordinary values stay visible and searchable.
+        found = self.s.get_table_data(SERVER, DATABASE, "mysql_users", **{"search[value]": "proxyuser2"})
+        self.assertGreater(found["recordsFiltered"], 0)
+
+    def test_queries_on_credential_sources_are_refused(self):
+        for sql in ("SELECT hex(password) AS x FROM mysql_users",
+                    "SELECT * FROM disk.[mysql_users]",
+                    "SELECT * FROM 'runtime_mysql_users'",
+                    "SELECT * FROM global_variables",
+                    "SELECT @@admin-admin_credentials",
+                    "SELECT/**/CONFIG FILE"):
+            with self.subTest(sql=sql):
+                text = self.s.post_form(f"/{SERVER}/main/mysql_servers/sql/", data={"sql": sql}).text
+                self.assertIn("Read-only users cannot query", text)
+                self.assertHidden(text)
+
+    def test_config_diff_is_masked_but_still_reports_a_changed_password(self):
+        admin = ProxyWebSession()
+        admin.login()
+        admin.get("/")
+
+        def change(value):
+            admin.post_form(f"/{SERVER}/main/mysql_users/sql/", data={
+                "sql": f"UPDATE mysql_users SET password='{value}' WHERE username='proxyuser2'"})
+        try:
+            change("changed-secret-1")
+            self.s.get(f"/{SERVER}/config_diff/")
+            resp = self.s.post_json(f"/{SERVER}/config_diff/get", {})
+            self.assertHidden(resp.text)
+            self.assertNotIn("changed-secret-1", resp.text)
+            users = next(t for t in resp.json()["diff"]["tables"] if t["table_name"] == "mysql_users")
+            pair = users["differences"]["disk_vs_memory"]
+            self.assertNotEqual(pair["only_in_disk"][0]["password"], pair["only_in_memory"][0]["password"])
+        finally:
+            change("proxypass2")
+
+    def test_admin_still_sees_credentials(self):
+        admin = ProxyWebSession()
+        admin.login()
+        self.assertIn("proxypass2", admin.get(f"/{SERVER}/main/mysql_users/").text)
 
 
 class TestDefaultCredentialsHint(unittest.TestCase):

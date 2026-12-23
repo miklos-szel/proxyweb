@@ -66,6 +66,19 @@ class TestOidcValidation(unittest.TestCase):
                     oidc.validate_claims(bad, "https://org.okta.com", "cid", "n1")
 
 
+class TestPkce(unittest.TestCase):
+    """The authorization request carries an S256 challenge, the token request
+    its verifier, so a stolen authorization code is useless on its own."""
+
+    def test_challenge_matches_the_rfc_7636_example(self):
+        self.assertEqual(oidc.pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+                         "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+        url = oidc.build_authorize_url({"authorization_endpoint": "https://idp/a"}, "c", "https://app/cb",
+                                       "s", "n", "openid", "v" * 43)
+        self.assertIn("code_challenge_method=S256", url)
+        self.assertNotIn("v" * 43, url)
+
+
 class TestBackchannelRefusesRedirects(unittest.TestCase):
     """Discovery, token and userinfo requests must not follow redirects: a 3xx
     could lead to plain http (bypassing require_https) or an internal address,
@@ -92,7 +105,7 @@ class TestBackchannelRefusesRedirects(unittest.TestCase):
     def test_token_exchange(self):
         with patch.object(oidc.requests, 'post', return_value=self._redirect(307)) as post:
             with self.assertRaises(oidc.OidcError):
-                oidc.exchange_code(self.META, 'client', 'secret', 'code', 'https://app/cb')
+                oidc.exchange_code(self.META, 'client', 'secret', 'code', 'https://app/cb', 'verifier')
         self.assertIs(post.call_args.kwargs['allow_redirects'], False)
 
     def test_userinfo(self):

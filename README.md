@@ -182,11 +182,14 @@ When running in Docker, place variables in a `.env` file mounted at `/app/.env` 
 | `PROXYWEB_QUERY_SECONDS` | 30 | Read/write timeout for queries and SQL changes |
 | `PROXYWEB_RESULT_ROWS` | 5000 | Maximum rows returned by an editor query or report |
 | `PROXYWEB_EXPORT_BYTES` | 16777216 | Maximum size of a YAML export, database dump or CSV |
-| `PROXYWEB_SECURE_COOKIE` | off | Set to `1` when serving over HTTPS |
+| `PROXYWEB_SECURE_COOKIE` | automatic | The session cookie is Secure on HTTPS requests (behind a TLS proxy this needs `PROXYWEB_TRUST_PROXY=1`). `1` forces it on, `0` off |
 | `PROXYWEB_ENFORCE_CSP` | off | Set to `1` to enforce the Content Security Policy (it is sent report-only by default) |
 
 - **Sessions** are signed cookies. Changing any `auth` setting (passwords, users, Okta) signs everyone out on their next request.
 - **Production servers:** set `servers.<name>.environment` to `production`, `staging`, `test` or `development` (Settings → server → Environment). Without it, a name containing `prod` counts as production. Production servers get the red header border (`global.prod_warning`). LOAD/SAVE commands on them run only after the server name is typed into the confirmation dialog (`global.prod_confirm_load_save`, default on).
+- **Credentials and read-only users:** ProxySQL passwords and credential variables are masked for read-only users, who also cannot query the tables that hold them (`mysql_users`, `pgsql_users`, `global_variables`, `@@` variables, `SELECT CONFIG`). Set `global.readonly_hide_credentials: false` to turn this off.
+- **Query history:** statements that set a password or credential are stored with their values replaced by `<redacted>`.
+- **TLS to ProxySQL:** a DSN may carry `ssl_ca`, `ssl_cert`, `ssl_key`, `ssl_cipher`, `ssl_verify_cert`, `ssl_verify_identity`, `ssl_disabled` and `tls_versions` (raw YAML editor). They apply to reads, SQL changes and dumps.
 - **SQL editor:** statements other than a single SELECT are shown, formatted, in a review dialog before they run.
 - **Settings:** the structured editor never receives stored passwords, the signing key or the Okta client secret. A blank field keeps the stored value. Re-enter a DSN password when changing its host, port or user. Each save keeps a dated snapshot in `config/backups/` (the last ten) plus `config.yml.bak`; *Restore a backup* loads one into the raw editor for review.
 - **Concurrent edits:** a settings save or row edit based on data another user has changed since it was loaded is rejected with HTTP 409 instead of overwriting it. Reload and re-apply.

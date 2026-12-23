@@ -378,8 +378,9 @@ def regressions(browser):
     assert page.evaluate('formState.dirty') is True, 'edits made during the save were marked as saved'
     page.route('**/settings/ui_save/', lambda route: route.fulfill(json={'success': True, 'revision': 'saved-rev-2'}))
     page.evaluate('saveSettings()')
-    page.wait_for_function("formState.revision === 'saved-rev-2'")
-    assert page.evaluate('formState.dirty') is False, 'a clean save left the form dirty'
+    # Not the revision: a clean save reloads the real one, which may already
+    # have replaced 'saved-rev-2'. This times out if the form stays dirty.
+    page.wait_for_function('formState.dirty === false')
     page.unroute('**/settings/ui_save/')
     page.evaluate('formState.dirty = false')
 

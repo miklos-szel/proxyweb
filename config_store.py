@@ -79,6 +79,8 @@ def preserve_secrets(form, cfg):
         field = f'{section}_{key}'
         if not form.get(field):
             form[field] = cfg[section].get(key, '')
+    for field in [f for f in form if f.endswith('_tls')]:
+        del form[field]  # set below from the stored file only
     # JSON object keys may arrive in a different order than in the YAML file.
     for field, name in list(form.items()):
         match = re.fullmatch(r'server_(\d+)_name', field)
@@ -88,8 +90,12 @@ def preserve_secrets(form, cfg):
         source = form.get(f'server_{i}_source', name)
         for j, dsn in enumerate(dsn_list(cfg, source)):
             prefix = f'server_{i}_dsn_{j}_'
-            if (not isinstance(dsn, dict) or prefix + 'host' not in form
-                    or form.get(prefix + 'passwd')):
+            if not isinstance(dsn, dict) or prefix + 'host' not in form:
+                continue
+            # The editor has no TLS fields: without this a save dropped them
+            # and later connections were silently unprotected.
+            form[prefix + 'tls'] = mdb.tls_options(dsn)
+            if form.get(prefix + 'passwd'):
                 continue
             if all(str(dsn.get(k, '')) == form.get(prefix + k, '') for k in ('host', 'port', 'user')):
                 form[prefix + 'passwd'] = dsn.get('passwd', '')

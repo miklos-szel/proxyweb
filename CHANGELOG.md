@@ -8,6 +8,27 @@ Tagged releases live at <https://github.com/miklos-szel/proxyweb/releases>.
 
 ## [Unreleased]
 
+### Security
+- Read-only users no longer see ProxySQL credentials. Password columns and
+  credential variables (`admin-admin_credentials`, `mysql-monitor_password`, …)
+  are masked in table views, search, sorting and the config diff, and their
+  SELECTs and reports are refused when they use a users table,
+  `global_variables`, an `@@` variable or `SELECT CONFIG`. On by default; turn
+  it off with `global.readonly_hide_credentials: false`.
+- Query history stores `<redacted>` instead of the literals of statements that
+  set a password or credential. Entries recorded by older versions stay as they
+  are and are hidden from read-only users; clear the history to remove them.
+- SQL changes and dumps apply the DSN's `ssl_*`/`tls_versions` options, as reads
+  already did, and fail if the mysql client cannot apply one. MariaDB's client
+  checks the host name as well when only `ssl_verify_cert` is set. The
+  structured settings editor no longer drops these options on save.
+- The mysql client programs no longer inherit ProxyWeb's environment (signing
+  key, passwords, Okta secret).
+- Okta sign-in uses PKCE (S256).
+- The session cookie is Secure on HTTPS requests (behind a proxy with
+  `PROXYWEB_TRUST_PROXY=1`); `PROXYWEB_SECURE_COOKIE=0` or `1` overrides it.
+- The read-only SQL check understands SQLite's `[name]` identifiers.
+
 ## [2.7.0] — 2026-12-15
 
 ### Security

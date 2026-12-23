@@ -5,6 +5,7 @@ import fcntl
 import json
 import logging
 import os
+import re
 
 from mdb import atomic_write, state_dir
 
@@ -70,6 +71,51 @@ def _read_history_file(path, strict=False):
     return history
 
 
+# Not valid SQL on purpose: re-running a redacted entry must fail instead of
+# storing the placeholder as somebody's password.
+REDACTED = '<redacted>'
+_CREDENTIAL_NAME = re.compile(r'passw|credential|secret', re.I)
+_INSERT = re.compile(r'\b(?:INSERT|REPLACE)\b', re.I)
+_USERS_TABLE = re.compile(r'_users\b', re.I)
+# Comments, strings and quoted identifiers are read together, so a quote inside
+# one cannot shift where another starts. No alternative can backtrack.
+_TOKEN = re.compile(r"""
+    (?P<comment> --[^\n]* | \#[^\n]* | /\*.*?(?:\*/|\Z) )
+  | (?P<string>  '(?:[^']|'')*(?:'|\Z) | "(?:[^"]|"")*(?:"|\Z) )
+  | (?P<name>    `[^`]*(?:`|\Z) | \[[^\]]*(?:\]|\Z) )
+  | (?P<space>   \s+ )
+  | (?P<number>  \d[\w.]* )
+  | (?P<word>    \w+ )
+  | (?P<other>   . )""", re.S | re.X)
+
+
+def redact_sql(sql):
+    """``sql`` without credentials. A statement that mentions a password or
+    credential, or inserts into a users table, loses every literal, every value
+    after ``=`` and its comments: which one is the secret depends on column
+    order and names, so none is kept."""
+    if not (_CREDENTIAL_NAME.search(sql) or (_INSERT.search(sql) and _USERS_TABLE.search(sql))):
+        return sql
+    out = []
+    state = None  # 'expect' after "=", 'value' inside the unquoted value following it
+    for match in _TOKEN.finditer(sql):
+        kind, text = match.lastgroup, match.group()
+        if kind == 'comment':
+            kind, text = 'space', ' '
+        if state == 'value':
+            if kind != 'space' and text not in (',', ';', ')'):
+                continue
+            state = None
+        if kind == 'space' or text == '=':
+            state = 'expect' if text == '=' else state
+        elif state == 'expect':
+            state, text = 'value', REDACTED
+        elif kind in ('string', 'number'):
+            text = REDACTED
+        out.append(text)
+    return ''.join(out)
+
+
 def append_query_history(server, sql, user='admin'):
     """
     Append a SQL query entry to the per-server JSON history file.
@@ -79,7 +125,8 @@ def append_query_history(server, sql, user='admin'):
     concurrent gunicorn threads/workers cannot lose each other's entries, and
     the file is replaced via atomic_write (a shared ``.tmp`` name used to let
     two writers clobber each other's temp file). Only the newest
-    HISTORY_MAX_ENTRIES entries are kept.
+    HISTORY_MAX_ENTRIES entries are kept. Credentials are redacted; the entry is
+    marked so, which is what lets read-only users see it.
 
     Raises OSError/ValueError when the existing file cannot be read or is not a
     JSON list, rather than overwriting it (a missing file starts a new history).
@@ -93,7 +140,7 @@ def append_query_history(server, sql, user='admin'):
         return
     directory = _history_dir(create=True)
     path = _history_path(server)
-    entry = {"sql": sql, "timestamp": datetime.now().isoformat(), "user": user}
+    entry = {"sql": redact_sql(sql), "timestamp": datetime.now().isoformat(), "user": user, "redacted": True}
     # Closing the lock file releases the flock.
     with open(os.path.join(directory, f'{server}.lock'), 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -102,7 +149,7 @@ def append_query_history(server, sql, user='admin'):
         atomic_write(path, json.dumps(history[-HISTORY_MAX_ENTRIES:], indent=2))
 
 
-def load_query_history(server, limit=None):
+def load_query_history(server, limit=None, redacted_only=False):
     """
     Load stored query history for a server.
 
@@ -111,6 +158,7 @@ def load_query_history(server, limit=None):
     Parameters:
         server (str): Server identifier (validated for safe file-path use).
         limit (int | None): If set, return only the most recent `limit` entries.
+        redacted_only (bool): Skip entries recorded before credentials were redacted.
 
     Returns:
         list: A list of history entry dictionaries (each typically contains keys such as `sql`, `ts`/`timestamp`, and `user`).
@@ -118,6 +166,8 @@ def load_query_history(server, limit=None):
     if not _valid_history_server(server):
         return []
     history = _read_history_file(_history_path(server))
+    if redacted_only:
+        history = [e for e in history if e.get('redacted')]
     if limit:
         return history[-limit:]
     return history

@@ -11,6 +11,7 @@ import time — every function takes the current config values.
 """
 
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -95,8 +96,14 @@ def get_provider_metadata(issuer):
     return meta
 
 
-def build_authorize_url(meta, client_id, redirect_uri, state, nonce, scopes):
-    """Build the authorization endpoint redirect URL for the code flow."""
+def pkce_challenge(verifier):
+    """S256 code challenge for ``verifier`` (RFC 7636)."""
+    digest = hashlib.sha256(verifier.encode('ascii')).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b'=').decode('ascii')
+
+
+def build_authorize_url(meta, client_id, redirect_uri, state, nonce, scopes, verifier):
+    """Build the authorization endpoint redirect URL for the code flow (PKCE)."""
     params = {
         'client_id': client_id,
         'response_type': 'code',
@@ -104,11 +111,13 @@ def build_authorize_url(meta, client_id, redirect_uri, state, nonce, scopes):
         'redirect_uri': redirect_uri,
         'state': state,
         'nonce': nonce,
+        'code_challenge': pkce_challenge(verifier),
+        'code_challenge_method': 'S256',
     }
     return f"{meta['authorization_endpoint']}?{urlencode(params)}"
 
 
-def exchange_code(meta, client_id, client_secret, code, redirect_uri):
+def exchange_code(meta, client_id, client_secret, code, redirect_uri, verifier):
     """
     Exchange an authorization code for tokens at the token endpoint.
 
@@ -124,6 +133,7 @@ def exchange_code(meta, client_id, client_secret, code, redirect_uri):
                 'grant_type': 'authorization_code',
                 'code': code,
                 'redirect_uri': redirect_uri,
+                'code_verifier': verifier,
             },
             timeout=HTTP_TIMEOUT,
             allow_redirects=False,  # a 3xx then fails the status check below

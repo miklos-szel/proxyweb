@@ -272,6 +272,57 @@ class TestFlaskRouteGuards(unittest.TestCase):
                 self.assertFalse(proxyweb_app._is_read_only_sql(sql))
         self.assertTrue(proxyweb_app._is_read_only_sql("SELECT 'C:\\dir\\' AS path"))
 
+    def test_connection_test_uses_the_tls_options_a_save_keeps(self):
+        self._admin_session()
+        cfg = proxyweb_app.mdb.get_config()
+        cfg['servers'] = {'s': {'dsn': [{'host': 'old', 'port': 1, 'user': 'u', 'passwd': 'stored', 'ssl_ca': '/ca.pem'}]}}
+        with patch.object(proxyweb_app.mdb, 'get_config', return_value=cfg), \
+             patch.object(proxyweb_app.mdb, 'test_server_connection', return_value={'success': True}) as probe:
+            self.client.post('/settings/test_connection/', headers={'X-CSRF-Token': 't'},
+                             json={'server': 's', 'host': 'new', 'port': '1', 'user': 'u', 'passwd': ''})
+        data, tls = probe.call_args.args
+        self.assertEqual(tls, {'ssl_ca': '/ca.pem'})
+        self.assertFalse(data['passwd'], 'the stored password must not go to a changed host')
+
+    def test_bracket_identifiers_in_read_only_gate(self):
+        """SQLite also quotes identifiers as [name]. The quote inside looked like
+        the start of a literal and hid the second statement. (ProxySQL 3.0.6
+        ignores that statement, so this was not exploitable there.)"""
+        self.assertFalse(proxyweb_app._is_read_only_sql("SELECT 1 AS [']; DELETE FROM scheduler; --']"))
+        self.assertTrue(proxyweb_app._is_read_only_sql("SELECT 1 AS [a;b]"))
+        self.assertFalse(proxyweb_app._is_read_only_sql("SELECT 1 AS ['] INTO OUTFILE '/tmp/x'"))
+
+    def test_credential_queries_are_recognised(self):
+        reads = proxyweb_app._reads_credentials
+        for sql in ('SELECT * FROM main."mysql_users"', "SELECT 1 FROM RUNTIME_PGSQL_USERS",
+                    "SELECT @@admin-stats_credentials", "SELECT /* x */ CONFIG FILE"):
+            with self.subTest(sql=sql):
+                self.assertTrue(reads(sql))
+        for sql in ("SELECT * FROM mysql_servers", "SELECT * FROM stats_mysql_users", "SELECT 1"):
+            with self.subTest(sql=sql):
+                self.assertFalse(reads(sql))
+
+    def test_readonly_role_sees_credentials_only_when_the_setting_is_off(self):
+        hide = proxyweb_app.security.hide_credentials
+        with proxyweb_app.app.test_request_context():
+            proxyweb_app.session['role'] = 'readonly'
+            self.assertTrue(hide({}))
+            self.assertFalse(hide({'global': {'readonly_hide_credentials': False}}))
+            proxyweb_app.session['role'] = 'admin'
+            self.assertFalse(hide({}))
+
+    def test_session_cookie_is_secure_on_https(self):
+        """Behind a TLS proxy the cookie lacked Secure unless
+        PROXYWEB_SECURE_COOKIE=1 was set as well."""
+        for scheme, setting, expected in (("https", None, True), ("http", None, False),
+                                          ("http", "1", True), ("https", "0", False)):
+            with self.subTest(scheme=scheme, setting=setting), patch.dict(os.environ):
+                os.environ.pop("PROXYWEB_SECURE_COOKIE", None)
+                if setting:
+                    os.environ["PROXYWEB_SECURE_COOKIE"] = setting
+                resp = proxyweb_app.app.test_client().get("/login", base_url=f"{scheme}://localhost")
+                self.assertEqual("Secure" in resp.headers["Set-Cookie"], expected)
+
     def test_sql_preview_reports_load_save(self):
         """The production typed-name guard depends on this: LOAD/SAVE must be
         found after comments and after a literal ending in a backslash."""

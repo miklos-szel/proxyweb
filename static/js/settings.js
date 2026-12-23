@@ -169,6 +169,7 @@ function populateForm(config) {
     document.getElementById('global_prod_warning').checked = true;
     document.getElementById('global_filter_tables').checked = false;
     document.getElementById('global_prod_confirm_load_save').checked = true;
+    document.getElementById('global_readonly_hide_credentials').checked = true;
     document.getElementById('global_hide_tables_container').innerHTML = '';
     const skipVarsContainer = document.getElementById('global_skip_variables_container');
     if (skipVarsContainer) skipVarsContainer.innerHTML = '';
@@ -196,6 +197,10 @@ function populateForm(config) {
 
         if (typeof global.prod_confirm_load_save !== 'undefined') {
             document.getElementById('global_prod_confirm_load_save').checked = Boolean(global.prod_confirm_load_save);
+        }
+
+        if (typeof global.readonly_hide_credentials !== 'undefined') {
+            document.getElementById('global_readonly_hide_credentials').checked = Boolean(global.readonly_hide_credentials);
         }
 
         if (global.hide_tables && Array.isArray(global.hide_tables)) {
